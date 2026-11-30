@@ -51,7 +51,9 @@ pub struct Recorder {
 
 impl Recorder {
     /// `debug` logs how much audio each track receives, every second.
-    pub fn start(meeting: &Meeting, whisper_model: &Path, debug: bool) -> Result<Recorder> {
+    /// `teams_enabled` starts the Teams log watcher; call detection still runs only when the
+    /// recorder loop opts in via `set_teams_mode`.
+    pub fn start(meeting: &Meeting, whisper_model: &Path, debug: bool, teams_enabled: bool) -> Result<Recorder> {
         let (live_tx, live) = live::spawn(whisper_model.to_path_buf(), meeting.dir())?;
         let backlog = live_tx.backlog();
         // The system track is the echo reference for the mic.
@@ -104,8 +106,15 @@ impl Recorder {
         // Always logged, so a bad recording can be traced to the device it came from.
         log(&format!("mic: {} ({} Hz, {} ch)", mic.device, mic.rate, mic.channels));
         log(&format!("system audio: tap of everything except heyListen, output device {}", system.device));
-        let events_path = meeting.dir().join("teams.jsonl");
-        let log_watcher = Some(LogWatcher::start(meeting.start, timeline.clone(), events_path));
+        if teams_enabled {
+            log("teams mode: enabled (config or HEYLISTEN_TEAMS); will scope audio when Teams is in a call");
+        }
+        let log_watcher = if teams_enabled {
+            let events_path = meeting.dir().join("teams.jsonl");
+            Some(LogWatcher::start(meeting.start, timeline.clone(), events_path))
+        } else {
+            None
+        };
         Ok(Recorder {
             mic: Some(mic),
             system: Some(system),
@@ -724,7 +733,7 @@ fn launch(exe: &Path, meeting_id: &str, log: &Path) -> Result<()> {
     let mut open = Command::new("open");
     open.args(["-n", "-g", "-a"]).arg(&app);
     // `open` doesn't pass on the environment; the recorder needs to find the same config.
-    for var in ["XDG_CONFIG_HOME", "HEYLISTEN_DEBUG"] {
+    for var in ["XDG_CONFIG_HOME", "HEYLISTEN_DEBUG", "HEYLISTEN_TEAMS"] {
         if let Some(value) = std::env::var_os(var) {
             open.arg("--env").arg(format!("{var}={}", value.to_string_lossy()));
         }
@@ -821,7 +830,8 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
         muted: None,
     };
     write_state(&state)?;
-    let mut recorder = Recorder::start(&meeting, &config.whisper_model, config.debug).context("can't start recording")?;
+    let mut recorder =
+        Recorder::start(&meeting, &config.whisper_model, config.debug, config.teams_mode).context("can't start recording")?;
     RECORDING.store(true, Ordering::SeqCst);
     let mut next_report = Instant::now() + BACKLOG_EVERY;
     let mut next_state = Instant::now();
@@ -836,8 +846,8 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
             log(if quiet { "mic: no audio for 5 s (disconnected, or taken by another app?)" } else { "mic: audio again" });
             mic_quiet = quiet;
         }
-        // Teams mode: check about once a second whether modulehost is in a call.
-        if Instant::now() >= next_teams {
+        // Opt-in Teams mode: check about once a second whether modulehost is in a call.
+        if config.teams_mode && Instant::now() >= next_teams {
             recorder.set_teams_mode(teams::in_call());
             next_teams += Duration::from_secs(1);
         }

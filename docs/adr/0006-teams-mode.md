@@ -11,9 +11,11 @@ During a Teams call, heyListen used to record all system audio and the mic conti
 3. **Watch Teams' local log** (`MSTeams_*.log` in the Group Container) for join / leave / `SetMuteState`. Timestamps are treated as UTC despite a labelled offset (measured). The log is written in ~4 KB blocks, so the mic gate waits on a watermark instead of a fixed back-buffer.
 4. **Mute direction from toggle parity is not trusted yet.** A solo "Meet now" (join unmuted → mute → unmute → leave) has not confirmed whether an unmuted join emits `SetMuteState`. Until `TRUST_MUTE_PARITY` is flipped to true after that check, the mic gate **never silences** from the log; stretches after a toggle are exported as `capture.unconfirmed`. Unknown mute → record the mic (user choice in the plan).
 5. **Export** `source_app: teams` and a `capture:` block (`scope`, `muted`, `unconfirmed`) for agent handoff. The plan's `teams:` YAML shape is folded into `capture` so one frontmatter schema covers all call apps later.
+6. **Opt-in.** `teams_mode = false` in config (default) and no cargo feature / nightly channel: existing installs keep today's full system-audio behaviour until `teams_mode = true` or `HEYLISTEN_TEAMS=1`. There is no separate beta/Sparkle track; releases are `v*` tags + Homebrew cask only.
 
 ## Consequences
 
 - Live "Me" lines can lag the log (typically 5–30 s) once parity-based silencing is enabled; others stay instant.
 - A Teams update can change the log format; an unrecognised timeline fails open and is flagged.
 - Manual start/stop unchanged; no pause-mic fallback; no IT pairing required.
+- Shipping the code behind the config flag does not change default capture; turning it on still needs the unmuted-join parity check before mute silencing is trusted.

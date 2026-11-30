@@ -23,3 +23,7 @@ keep_audio = false
 # Keep recordings (for 7 days, as above) and log details to recorder.log in the meeting
 # folder. On by default while heyListen is being tuned.
 debug = true
+
+# Teams mode: during a Teams call, record only Teams' system audio and watch the mute log.
+# Off by default (same capture as today). Set true, or HEYLISTEN_TEAMS=1, to try it.
+teams_mode = false

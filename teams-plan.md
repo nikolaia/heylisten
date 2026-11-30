@@ -45,6 +45,8 @@ Today's sequence, local time:
 
 **Implementation default (2026-11-30):** `TRUST_MUTE_PARITY = false` in `src/teams.rs`. Teams-only system audio and log/metadata ship; mic silencing waits on that unmuted-join check. Prefer keeping audio over wrongly dropping speech. Frontmatter uses `source_app` + `capture` (plan's `teams:` block folded in). See `docs/adr/0006-teams-mode.md`.
 
+**Release gate:** `config.teams_mode` defaults to **false** (also `HEYLISTEN_TEAMS` to enable). No nightly/beta channel in-repo; shipping the feature behind the config flag keeps default behaviour unchanged.
+
 **Watch out:** a Teams update is already announced in your log (`upcomingVersion 26246.1709.5146.8945`). The log format is undocumented and can change, so detection must recognise its own failure.
 
 ## Design
