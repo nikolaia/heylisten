@@ -679,7 +679,10 @@ mod tests {
     #[test]
     fn timestamps_are_read_as_utc_despite_offset_label() {
         let ts = parse_log_timestamp(MUTE).unwrap();
-        assert_eq!(ts, Utc.with_ymd_and_hms(2026, 10, 2, 6, 45, 48).unwrap());
+        // MUTE stamp is `…06:45:48.111111+02:00`; offset is ignored, fractional seconds kept as UTC.
+        let expected = Utc.with_ymd_and_hms(2026, 10, 2, 6, 45, 48).unwrap()
+            + chrono::Duration::microseconds(111_111);
+        assert_eq!(ts, expected);
         assert!(timestamp_plausible(ts, Utc.with_ymd_and_hms(2026, 10, 2, 6, 50, 0).unwrap()));
         assert!(!timestamp_plausible(ts, Utc.with_ymd_and_hms(2026, 10, 2, 12, 0, 0).unwrap()));
     }
