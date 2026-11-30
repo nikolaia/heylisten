@@ -13,6 +13,8 @@ When you stop, a Markdown note lands on your Desktop with a summary, decisions, 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 **[⬇️ Download for Mac (Apple Silicon)](https://github.com/nikolaia/heylisten/releases/latest/download/heyListen-macos-arm64.zip)**
+·
+**[Nightly (prerelease)](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip)**
 
 </div>
 
@@ -172,7 +174,7 @@ Meetings (audio while recording, transcripts, metadata) are kept in `~/Library/A
 
 Downloads use HTTPS only, redirects included. A file that doesn't match its checksum is deleted, never used, so someone intercepting the connection (or a compromised mirror) can only make the download fail. Interrupted downloads resume, and the checksum covers the whole file, resumed part included. See [ADR 0004](docs/adr/0004-models-downloaded-on-request.md) and [ADR 0005](docs/adr/0005-built-in-summary-engine.md).
 
-**Releases.** The app is built by [GitHub Actions](.github/workflows/release.yml) straight from this repository. Every action is pinned to a commit SHA, dependencies are locked (`Cargo.lock`) and checked with `cargo audit`, and each release includes its SHA-256 and a signed build-provenance attestation. To check a download:
+**Releases.** The app is built by [GitHub Actions](.github/workflows/release.yml) straight from this repository. Every action is pinned to a commit SHA, dependencies are locked (`Cargo.lock`) and checked with `cargo audit`, and each release includes its SHA-256 and a signed build-provenance attestation. A rolling **[Nightly](https://github.com/nikolaia/heylisten/releases/tag/nightly)** prerelease ([workflow](.github/workflows/nightly.yml)) rebuilds when `main` moves; the zip filename stays `heyListen-macos-arm64.zip`, so the [nightly download link](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip) is stable. To check a download:
 
 ```bash
 shasum -a 256 -c SHA256SUMS                                    # matches the release's checksum
@@ -199,7 +201,7 @@ nix develop -c scripts/check.sh                         # what CI checks: tests,
 git config core.hooksPath .githooks                     # run check.sh before every push
 ```
 
-The build downloads sherpa-onnx and small speaker-recognition and voice-detection models, which get embedded in the binary. Pushing a `v*` tag runs [the release workflow](.github/workflows/release.yml), which builds the app and attaches the zip to a GitHub Release.
+The build downloads sherpa-onnx and small speaker-recognition and voice-detection models, which get embedded in the binary. Pushing a `v*` tag runs [the release workflow](.github/workflows/release.yml), which builds the app and attaches the zip to a GitHub Release. The [nightly workflow](.github/workflows/nightly.yml) publishes a prerelease under the movable `nightly` tag when `main` has new commits (or when dispatched with **force**).
 
 **Debugging:** *Keep recordings for 7 days (debug)* is on by default while heyListen is being tuned. Turn it off under **Settings** in the menu, or with `debug = false` in the config. It keeps each meeting's audio so `heylisten process <id>` can redo the note, and logs the devices, audio errors, how much audio each track receives, when the mic stops delivering audio, how far behind live transcription is (every minute), and the speaker turns to `recorder.log` in the meeting folder. **Kept audio is always deleted after 7 days**, whatever the settings; transcripts and notes stay.
 
