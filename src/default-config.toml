@@ -26,4 +26,5 @@ debug = true
 
 # Teams mode: during a Teams call, record only Teams' system audio and watch the mute log.
 # Off by default (same capture as today). Set true, or HEYLISTEN_TEAMS=1, to try it.
+# HEYLISTEN_TEAMS=0 (or false/off/no) forces it off even if this file says true.
 teams_mode = false

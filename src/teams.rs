@@ -88,8 +88,10 @@ pub enum TeamsEvent {
 }
 
 /// Mute timeline derived from the Teams log. Shared with the mic gate.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MuteTimeline {
+    /// When true, join/toggle parity drives silence and status mute; when false, fail open.
+    pub trust_mute_parity: bool,
     /// Meeting-relative transitions: (ms, muted).
     pub transitions: Vec<(u64, bool)>,
     /// Newest log timestamp converted to meeting ms: the timeline is complete up to here.
@@ -97,7 +99,7 @@ pub struct MuteTimeline {
     pub unrecognized: bool,
     /// True while a non-CallMonitor meeting window is open.
     pub in_meeting: bool,
-    /// Best-effort mute for status; `None` when direction is unknown.
+    /// Best-effort mute for status; `None` when direction is unknown / untrusted.
     pub muted: Option<bool>,
     toggle_count: u32,
     current_window: Option<String>,
@@ -107,10 +109,32 @@ pub struct MuteTimeline {
     pub closed_unconfirmed: Vec<Interval>,
 }
 
+impl Default for MuteTimeline {
+    fn default() -> MuteTimeline {
+        MuteTimeline::new(TRUST_MUTE_PARITY)
+    }
+}
+
 impl MuteTimeline {
+    pub fn new(trust_mute_parity: bool) -> MuteTimeline {
+        MuteTimeline {
+            trust_mute_parity,
+            transitions: Vec::new(),
+            watermark_ms: 0,
+            unrecognized: false,
+            in_meeting: false,
+            muted: None,
+            toggle_count: 0,
+            current_window: None,
+            unconfirmed_open: None,
+            closed_muted: Vec::new(),
+            closed_unconfirmed: Vec::new(),
+        }
+    }
+
     /// Whether the mic gate should replace audio at `ms` with silence.
     pub fn silence_at(&self, ms: u64) -> bool {
-        if self.unrecognized || !TRUST_MUTE_PARITY {
+        if self.unrecognized || !self.trust_mute_parity {
             return false;
         }
         let mut muted = false;
@@ -128,10 +152,13 @@ impl MuteTimeline {
         self.in_meeting = true;
         self.current_window = Some(window.to_string());
         self.toggle_count = 0;
-        self.muted = Some(false);
         self.unconfirmed_open = None;
-        if TRUST_MUTE_PARITY {
+        if self.trust_mute_parity {
+            self.muted = Some(false);
             self.transitions.push((at_ms, false));
+        } else {
+            // Direction untrusted: do not claim unmuted for status/tray.
+            self.muted = None;
         }
     }
 
@@ -151,15 +178,16 @@ impl MuteTimeline {
             return;
         }
         self.toggle_count = self.toggle_count.saturating_add(1);
-        if TRUST_MUTE_PARITY {
+        if self.trust_mute_parity {
             let muted = self.toggle_count % 2 == 1;
-            self.muted = Some(muted);
-            self.transitions.push((at_ms, muted));
-            if let Some(start) = self.open_muted_start() {
-                if !muted {
+            // Close any open muted stretch before recording the unmute transition.
+            if !muted {
+                if let Some(start) = self.open_muted_start() {
                     self.closed_muted.push(Interval { start_ms: start, end_ms: at_ms });
                 }
             }
+            self.muted = Some(muted);
+            self.transitions.push((at_ms, muted));
         } else {
             // Direction unknown: never silence; mark from first toggle as unconfirmed.
             self.muted = None;
@@ -170,7 +198,7 @@ impl MuteTimeline {
     }
 
     fn open_muted_start(&self) -> Option<u64> {
-        if !TRUST_MUTE_PARITY {
+        if !self.trust_mute_parity {
             return None;
         }
         let mut start = None;
@@ -197,7 +225,7 @@ impl MuteTimeline {
                 self.closed_muted.push(Interval { start_ms: start, end_ms: at_ms });
             }
             // Leave ends the muted stretch; keep last transition as unmuted for cleanliness.
-            if TRUST_MUTE_PARITY {
+            if self.trust_mute_parity {
                 self.transitions.push((at_ms, false));
             }
         }
@@ -267,8 +295,9 @@ impl MicGate {
     pub fn push(&mut self, start: u64, samples: &[f32]) -> Vec<f32> {
         debug_assert_eq!(start, self.next, "mic gate samples must be contiguous");
         self.next = start + samples.len() as u64;
+        let trust = self.timeline.lock().unwrap().trust_mute_parity;
         // Hold only when silencing is trusted: otherwise live Me audio must not wait on the log.
-        if !self.active || !TRUST_MUTE_PARITY {
+        if !self.active || !trust {
             return samples.to_vec();
         }
         if self.held.is_empty() {
@@ -462,13 +491,13 @@ fn watch_loop(meeting_start: DateTime<Local>, timeline: Arc<Mutex<MuteTimeline>>
         recorder::log("teams: no MSTeams_*.log files");
         return;
     }
-    let seed = read_seed_text(&logs);
-    apply_text(&seed, meeting_start, &timeline, &events_path, true);
+    let seed = read_seed_lossy(&logs);
+    apply_lines(&seed, meeting_start, &timeline, &events_path, true);
 
-    // Tail the newest file; follow rotation.
+    // Tail the newest file; follow rotation. Keep a byte buffer for a partial trailing line.
     let mut current = logs[0].clone();
     let mut offset = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
-    let mut buf = String::new();
+    let mut pending = Vec::new();
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(250));
         let logs = newest_logs(&dir);
@@ -479,10 +508,11 @@ fn watch_loop(meeting_start: DateTime<Local>, timeline: Arc<Mutex<MuteTimeline>>
             // Finish the old file, then follow the new one from the start.
             if let Ok(mut f) = File::open(&current) {
                 let _ = f.seek(SeekFrom::Start(offset));
-                buf.clear();
-                let _ = f.read_to_string(&mut buf);
-                apply_text(&buf, meeting_start, &timeline, &events_path, false);
+                let chunk = read_lossy_bytes(&mut f);
+                let lines = take_lines(&mut pending, &chunk, true);
+                apply_lines(&lines, meeting_start, &timeline, &events_path, false);
             }
+            pending.clear();
             current = logs[0].clone();
             offset = 0;
         }
@@ -490,40 +520,66 @@ fn watch_loop(meeting_start: DateTime<Local>, timeline: Arc<Mutex<MuteTimeline>>
         let Ok(len) = f.seek(SeekFrom::End(0)) else { continue };
         if len < offset {
             offset = 0; // truncated
+            pending.clear();
         }
         if len == offset {
-            // Timestamp sanity on quiet tails: if we have a watermark far from now, mark bad.
-            check_timestamp_sanity(&timeline, &events_path);
             continue;
         }
         let _ = f.seek(SeekFrom::Start(offset));
-        buf.clear();
-        let _ = f.read_to_string(&mut buf);
+        let chunk = read_lossy_bytes(&mut f);
         offset = len;
-        apply_text(&buf, meeting_start, &timeline, &events_path, false);
-        check_timestamp_sanity(&timeline, &events_path);
+        let lines = take_lines(&mut pending, &chunk, false);
+        apply_lines(&lines, meeting_start, &timeline, &events_path, false);
     }
 }
 
-fn read_seed_text(logs: &[PathBuf]) -> String {
+/// Reads remaining file bytes and decodes lossily (Teams logs may contain invalid UTF-8).
+fn read_lossy_bytes(f: &mut File) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    buf
+}
+
+fn read_seed_lossy(logs: &[PathBuf]) -> Vec<String> {
     let mut parts = Vec::new();
     for path in logs.iter().take(2).rev() {
-        if let Ok(text) = fs::read_to_string(path) {
-            parts.push(text);
+        if let Ok(bytes) = fs::read(path) {
+            parts.push(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
-    parts.join("\n")
+    parts.join("\n").lines().map(|l| l.to_string()).collect()
 }
 
-fn apply_text(
-    text: &str,
+/// Appends `chunk` to `pending` and returns complete lines. When `flush` is true, also emits a
+/// trailing partial line (end of file / rotation).
+fn take_lines(pending: &mut Vec<u8>, chunk: &[u8], flush: bool) -> Vec<String> {
+    pending.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+        let mut line = pending.drain(..=i).collect::<Vec<u8>>();
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    if flush && !pending.is_empty() {
+        lines.push(String::from_utf8_lossy(pending).into_owned());
+        pending.clear();
+    }
+    lines
+}
+
+fn apply_lines(
+    lines: &[String],
     meeting_start: DateTime<Local>,
     timeline: &Arc<Mutex<MuteTimeline>>,
     events_path: &Path,
     seed: bool,
 ) {
     // When seeding, only keep events from the latest join without a matching leave.
-    let lines: Vec<&str> = text.lines().collect();
     let filtered: Vec<&str> = if seed {
         let mut last_join = 0;
         let mut open = false;
@@ -534,7 +590,7 @@ fn apply_text(
                     open = true;
                 }
                 LogLine::Leave { window } => {
-                    if let LogLine::Join { window: j } = parse_line(lines[last_join])
+                    if let LogLine::Join { window: j } = parse_line(&lines[last_join])
                         && j == window
                     {
                         open = false;
@@ -543,9 +599,13 @@ fn apply_text(
                 _ => {}
             }
         }
-        if open { lines[last_join..].to_vec() } else { Vec::new() }
+        if open {
+            lines[last_join..].iter().map(|s| s.as_str()).collect()
+        } else {
+            Vec::new()
+        }
     } else {
-        lines
+        lines.iter().map(|s| s.as_str()).collect()
     };
 
     // Plan: newest line must be within minutes of now. Older join lines in a long call are fine.
@@ -581,9 +641,10 @@ fn apply_text(
                 recorder::log(&format!("teams: leave at {} ms", at_ms));
             }
             LogLine::MuteToggle => {
+                let trust = timeline.lock().unwrap().trust_mute_parity;
                 timeline.lock().unwrap().apply_toggle(at_ms);
                 append_event(events_path, &TeamsEvent::MuteToggle { at_ms });
-                if TRUST_MUTE_PARITY {
+                if trust {
                     let muted = timeline.lock().unwrap().muted;
                     recorder::log(&format!("teams: mute toggle at {} ms → {:?}", at_ms, muted));
                 } else {
@@ -601,16 +662,6 @@ fn apply_text(
 fn meeting_ms(meeting_start: DateTime<Local>, ts: DateTime<Utc>) -> u64 {
     let local = ts.with_timezone(&Local);
     (local - meeting_start).num_milliseconds().max(0) as u64
-}
-
-fn check_timestamp_sanity(timeline: &Arc<Mutex<MuteTimeline>>, events_path: &Path) {
-    let t = timeline.lock().unwrap();
-    if t.unrecognized || t.watermark_ms == 0 {
-        return;
-    }
-    // Absolute stamp sanity is applied when lines are parsed (`timestamp_plausible`). Rotation
-    // and quiet tails are handled by the watch loop; nothing further to do here yet.
-    let _ = (t.watermark_ms, events_path);
 }
 
 /// When the newest absolute log time is more than this far from wall clock, the format is wrong.
@@ -688,11 +739,16 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_parity_never_silences_but_marks_unconfirmed() {
+    fn default_trust_matches_const() {
         assert!(!TRUST_MUTE_PARITY, "default must stay fail-open until unmuted-join is verified");
-        let mut t = MuteTimeline::default();
+        assert!(!MuteTimeline::default().trust_mute_parity);
+    }
+
+    #[test]
+    fn untrusted_parity_never_silences_but_marks_unconfirmed() {
+        let mut t = MuteTimeline::new(false);
         t.apply_join(0, "w1");
-        assert_eq!(t.muted, Some(false));
+        assert_eq!(t.muted, None, "join must not claim unmuted while direction is untrusted");
         assert!(!t.silence_at(1_000));
         t.apply_toggle(5_000);
         assert_eq!(t.muted, None);
@@ -704,38 +760,70 @@ mod tests {
     }
 
     #[test]
+    fn trusted_parity_silences_odd_toggles() {
+        let mut t = MuteTimeline::new(true);
+        t.apply_join(0, "w1");
+        assert_eq!(t.muted, Some(false));
+        assert!(!t.silence_at(1_000));
+        t.apply_toggle(5_000);
+        assert_eq!(t.muted, Some(true));
+        assert!(t.silence_at(6_000));
+        t.apply_toggle(10_000);
+        assert_eq!(t.muted, Some(false));
+        assert!(!t.silence_at(11_000));
+        let (muted, unconfirmed) = t.export(12_000);
+        assert_eq!(muted, vec![Interval { start_ms: 5_000, end_ms: 10_000 }]);
+        assert!(unconfirmed.is_empty());
+    }
+
+    #[test]
     fn gate_passthrough_when_inactive_or_parity_untrusted() {
-        let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
+        let timeline = Arc::new(Mutex::new({
+            let mut t = MuteTimeline::new(false);
+            t.watermark_ms = 0;
+            t
+        }));
         let mut gate = MicGate::new(timeline);
-        // Inactive: immediate.
         let out = gate.push(0, &[0.5, 0.5]);
         assert_eq!(out, vec![0.5, 0.5]);
 
         gate.set_active(true);
         let chunk = vec![0.25f32; 100];
         let out = gate.push(2, &chunk);
-        if TRUST_MUTE_PARITY {
-            // Holding for the watermark is only used once silencing is trusted.
-            assert!(out.len() <= 100);
-        } else {
-            assert_eq!(out, chunk, "must not delay Me audio while mute parity is untrusted");
-        }
+        assert_eq!(out, chunk, "must not delay Me audio while mute parity is untrusted");
     }
 
     #[test]
-    fn gate_cap_releases_as_recorded_and_marks_unconfirmed() {
-        if !TRUST_MUTE_PARITY {
-            // Hold/cap path is unused until parity is trusted; push stays passthrough.
-            let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
-            let mut gate = MicGate::new(timeline);
-            gate.set_active(true);
-            let big = vec![0.3f32; HOLD_CAP_SAMPLES + 10];
-            let out = gate.push(0, &big);
-            assert_eq!(out, big);
-            assert!(gate.forced_unconfirmed.is_empty());
-            return;
-        }
-        let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
+    fn gate_holds_for_watermark_when_trusted() {
+        let timeline = Arc::new(Mutex::new({
+            let mut t = MuteTimeline::new(true);
+            t.watermark_ms = 2_000;
+            t
+        }));
+        let mut gate = MicGate::new(timeline.clone());
+        gate.set_active(true);
+        let chunk = vec![0.25f32; 100];
+        let out = gate.push(0, &chunk);
+        assert_eq!(out.len(), 100);
+        assert!(out.iter().all(|&s| s == 0.25));
+
+        timeline.lock().unwrap().watermark_ms = 0;
+        let start = gate.next;
+        let late = vec![0.1f32; 50];
+        let out = gate.push(start, &late);
+        assert!(out.is_empty(), "held until watermark advances");
+        timeline.lock().unwrap().watermark_ms = 60_000;
+        let flushed = gate.flush();
+        assert_eq!(flushed.len(), 50);
+    }
+
+    #[test]
+    fn gate_cap_releases_as_recorded_and_marks_unconfirmed_when_trusted() {
+        let timeline = Arc::new(Mutex::new({
+            let mut t = MuteTimeline::new(true);
+            t.watermark_ms = 0;
+            t
+        }));
         let mut gate = MicGate::new(timeline);
         gate.set_active(true);
         let big = vec![0.3f32; HOLD_CAP_SAMPLES + 10];
@@ -746,8 +834,22 @@ mod tests {
     }
 
     #[test]
+    fn take_lines_buffers_partial_trailing_bytes() {
+        let mut pending = Vec::new();
+        let first = take_lines(&mut pending, b"hello\nwor", false);
+        assert_eq!(first, vec!["hello"]);
+        assert_eq!(pending, b"wor");
+        let second = take_lines(&mut pending, b"ld\n", false);
+        assert_eq!(second, vec!["world"]);
+        assert!(pending.is_empty());
+        let third = take_lines(&mut pending, b"partial", true);
+        assert_eq!(third, vec!["partial"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn leave_only_matches_same_window() {
-        let mut t = MuteTimeline::default();
+        let mut t = MuteTimeline::new(false);
         t.apply_join(0, "aaa");
         t.apply_leave(100, "bbb");
         assert!(t.in_meeting);

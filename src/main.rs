@@ -177,10 +177,10 @@ fn status() -> Result<ExitCode> {
             let mut extras = Vec::new();
             if teams_mode {
                 extras.push("Teams mode");
+                // Only show muted/unmuted when direction is trusted (Some); omit when unconfirmed.
                 match muted {
                     Some(true) => extras.push("muted"),
                     Some(false) => extras.push("unmuted"),
-                    None if teams_mode => {}
                     None => {}
                 }
             }

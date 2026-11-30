@@ -216,7 +216,7 @@ The build downloads sherpa-onnx and small speaker-recognition and voice-detectio
 
 ## Teams mode
 
-**Off by default.** Set `teams_mode = true` in `~/.config/heylisten/config.toml`, or `HEYLISTEN_TEAMS=1`, to try it. With that on, during a Microsoft Teams call heyListen:
+**Off by default.** Set `teams_mode = true` in `~/.config/heylisten/config.toml`, or `HEYLISTEN_TEAMS=1`, to try it (`HEYLISTEN_TEAMS=0` forces off). With that on, during a Microsoft Teams call heyListen:
 
 1. **System track:** only Teams (other apps' audio is left out).
 2. **Mic track:** prepared to wait on Teams' local mute log so muted stretches can be silenced without Accessibility or Screen Recording. Until an unmuted-join log check confirms mute direction, the mic is **kept** and uncertain stretches are marked `capture.unconfirmed` in the note (safe default).

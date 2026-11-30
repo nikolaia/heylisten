@@ -47,6 +47,8 @@ pub struct Recorder {
     teams_mode: bool,
     ever_teams: bool,
     meeting_dir: PathBuf,
+    /// Target `on` for a Teams tap switch that already failed; skip retries until `on` changes.
+    teams_tap_gave_up: Option<bool>,
 }
 
 impl Recorder {
@@ -131,12 +133,18 @@ impl Recorder {
             teams_mode: false,
             ever_teams: false,
             meeting_dir: meeting.dir(),
+            teams_tap_gave_up: None,
         })
     }
 
     /// Swaps the system tap and mic gate when entering or leaving a Teams call.
     pub fn set_teams_mode(&mut self, on: bool) {
         if on == self.teams_mode {
+            self.teams_tap_gave_up = None;
+            return;
+        }
+        if self.teams_tap_gave_up == Some(on) {
+            // Already failed for this target; wait until call status (desired `on`) changes.
             return;
         }
         let scope = if on {
@@ -144,13 +152,17 @@ impl Recorder {
         } else {
             Scope::Everything
         };
+        // Drop the old tap before creating the new one so both never feed sys_tx (duplicate
+        // into the system track and AEC). Gap filling covers the swap.
+        let previous = self.system.take();
         let tx = self.sys_tx.clone();
         match System::start(Box::new(move |s, rate, at| drop(tx.send((s.to_vec(), rate, at)))), scope.clone()) {
             Ok(system) => {
-                // Dropping the old tap first; gap filling covers the swap.
+                drop(previous);
                 self.system = Some(system);
                 self.teams_mode = on;
                 self.ever_teams |= on;
+                self.teams_tap_gave_up = None;
                 // Hold/silence only once unmute-join parity is trusted; until then passthrough.
                 self.gate.lock().unwrap().set_active(on && teams::TRUST_MUTE_PARITY);
                 let capture_scope = if on { CaptureScope::App } else { CaptureScope::System };
@@ -169,8 +181,12 @@ impl Recorder {
                 }
             }
             Err(e) => {
-                // Fail open: keep the previous tap rather than drop call audio.
-                log(&format!("teams mode: couldn't switch system tap ({e:#}); keeping previous scope"));
+                // Fail open: restore the previous tap rather than sit with no system audio.
+                self.system = previous;
+                self.teams_tap_gave_up = Some(on);
+                log(&format!(
+                    "teams mode: couldn't switch system tap ({e:#}); keeping previous scope (won't retry until call status changes)"
+                ));
             }
         }
     }
@@ -194,12 +210,6 @@ impl Recorder {
             // Skipped while mute parity is untrusted (mic was never held).
             log("Waiting for Teams' log…");
             let deadline = Instant::now() + teams::STOP_WAIT;
-            let stop_ms = {
-                // Approximate: watermark is meeting-relative; treat "now" as a large target via wall clock
-                // by bumping watermark wait until it stops advancing or timeout.
-                0u64
-            };
-            let _ = stop_ms;
             while Instant::now() < deadline {
                 let wm = self.timeline.lock().unwrap().watermark_ms;
                 // Give the log a moment to flush its 4 KB block after the last mute change.
@@ -901,7 +911,7 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
     meeting.live_complete = live_ok;
     let end_ms = (meeting.end - meeting.start).num_milliseconds().max(0) as u64;
     let events = meeting.dir().join("teams.jsonl");
-    let (muted, mut unconfirmed) = teams::load_capture_from_events(&events, end_ms).unwrap_or_default();
+    let (muted, unconfirmed) = teams::load_capture_from_events(&events, end_ms).unwrap_or_default();
     // Cap-forced releases are only in the gate; they aren't re-read here. Frontmatter still
     // gets log-based unconfirmed stretches.
     if ever_teams {
@@ -909,10 +919,7 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
         meeting.capture = Some(CaptureInfo {
             scope: CaptureScope::App,
             muted,
-            unconfirmed: {
-                let _ = &mut unconfirmed;
-                unconfirmed
-            },
+            unconfirmed,
         });
     }
     finished.store(true, Ordering::SeqCst);

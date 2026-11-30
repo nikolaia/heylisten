@@ -80,14 +80,11 @@ pub fn render(meeting: &Meeting, transcript: &Transcript, transcription_model: &
 
     let _ = writeln!(out, "## Transkripsjon\n");
     // Placeholders for muted stretches, then ordinary paragraphs (muted segments omitted).
-    let mut muted_shown = std::collections::BTreeSet::new();
     if let Some(capture) = &meeting.capture {
         for interval in &capture.muted {
-            muted_shown.insert(interval.start_ms);
             let _ = writeln!(out, "*(dempet {})*\n", interval.format_clock());
         }
     }
-    let _ = muted_shown;
     for p in transcript.paragraphs() {
         let _ = writeln!(out, "**{}** [{}]\n{}\n", transcript.label(p.who), timestamp(p.start_ms), p.text);
     }
