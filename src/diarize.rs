@@ -415,7 +415,7 @@ fn split_into_runs(s: Segment, speakers: Vec<i32>) -> Vec<(i32, Segment)> {
                     part.end_ms = w.at_ms;
                 }
                 let start_ms = if parts.is_empty() { s.start_ms } else { w.at_ms };
-                parts.push((speaker, Segment { start_ms, end_ms: s.end_ms, who: s.who, text: String::new(), words: vec![w] }));
+                parts.push((speaker, Segment { start_ms, end_ms: s.end_ms, who: s.who, text: String::new(), words: vec![w], muted: s.muted }));
             }
         }
     }
@@ -497,7 +497,7 @@ mod tests {
     use super::*;
 
     fn seg(start_ms: u64, end_ms: u64, who: Who) -> Segment {
-        Segment { start_ms, end_ms, who, text: String::new(), words: Vec::new() }
+        Segment { start_ms, end_ms, who, text: String::new(), words: Vec::new(), muted: false }
     }
 
     fn turn(start_ms: u64, end_ms: u64, speaker: i32) -> Turn {

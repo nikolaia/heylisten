@@ -3,11 +3,20 @@
 
 mod mic;
 #[cfg(target_os = "macos")]
-mod system_macos;
+pub(crate) mod system_macos;
 
 pub use mic::Mic;
 
 pub type Sink = Box<dyn FnMut(&[f32], u32, u64) + Send>;
+
+/// What the system-audio tap listens to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything this machine plays, except heyListen itself.
+    Everything,
+    /// Only the named bundle IDs (and their helper processes).
+    Apps(Vec<String>),
+}
 
 /// Now, on the clock capture times use, in nanoseconds. On macOS that's the host clock both the
 /// mic and the system-audio tap stamp their buffers with, so the two tracks can be lined up
@@ -38,16 +47,20 @@ pub fn now_ns() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-/// Everything this machine plays, except heyListen itself.
+/// System-audio tap (macOS process tap).
 #[cfg(target_os = "macos")]
 pub use system_macos::System;
 
 #[cfg(not(target_os = "macos"))]
-pub struct System;
+pub struct System {
+    pub device: String,
+    pub scope: Scope,
+}
 
 #[cfg(not(target_os = "macos"))]
 impl System {
-    pub fn start(_sink: Sink) -> anyhow::Result<System> {
+    pub fn start(_sink: Sink, scope: Scope) -> anyhow::Result<System> {
+        let _ = scope;
         anyhow::bail!("system audio capture isn't supported on this platform yet")
     }
 }

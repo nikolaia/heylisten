@@ -98,7 +98,7 @@ pub fn process(meeting: &Meeting, config: &Config, reuse_live: bool, mode: Mode,
     // stopped (a crash, a Force Quit). Only the rest is transcribed. Without `reuse_live`, all
     // of it is done again from the audio.
     let live: Vec<Segment> = if reuse_live { live::read_from(&meeting.dir(), 0).map(|(segments, _)| segments).unwrap_or_default() } else { Vec::new() };
-    let transcript = if reuse_live && meeting.live_complete {
+    let mut transcript = if reuse_live && meeting.live_complete {
         Transcript::merge(vec![live])
     } else {
         if found && tracks.is_empty() {
@@ -138,8 +138,12 @@ pub fn process(meeting: &Meeting, config: &Config, reuse_live: bool, mode: Mode,
         segments.push(live);
         Transcript::merge(segments)
     };
+    // Safety net: mark Me segments that overlap Teams-muted intervals before names/summary.
+    if let Some(capture) = &meeting.capture {
+        transcript.mark_muted(&capture.muted);
+    }
     // Given next to nothing, the summary model invents a meeting. Nothing at all: no note.
-    let words: usize = transcript.segments.iter().map(|s| s.text.split_whitespace().count()).sum();
+    let words: usize = transcript.segments.iter().filter(|s| !s.muted).map(|s| s.text.split_whitespace().count()).sum();
     if words == 0 {
         bail!("nothing was said in '{}', so no note was written", meeting.title);
     }
@@ -151,7 +155,6 @@ pub fn process(meeting: &Meeting, config: &Config, reuse_live: bool, mode: Mode,
     }
 
     // Tell speakers apart: the Others first, then any room full of people on the mic.
-    let mut transcript = transcript;
     let mut others = 0;
     let started = Instant::now();
     // Both tracks at once: each uses a few cores, and they don't depend on each other until

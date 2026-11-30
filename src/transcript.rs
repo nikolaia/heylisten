@@ -31,8 +31,10 @@ pub struct Segment {
     /// When each word starts, so a segment can be split where the speaker changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<Word>,
+    /// True when this Me segment overlaps a Teams-muted interval (safety net for export).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Word {
     pub at_ms: u64,
@@ -105,14 +107,14 @@ impl Transcript {
         named.map_or_else(|| who.label(), |n| n.name.clone())
     }
 
-    /// The transcript as plain text, "Navn: tekst" per paragraph.
+    /// The transcript as plain text, "Navn: tekst" per paragraph. Skips muted segments.
     pub fn text(&self) -> String {
         self.paragraphs().iter().map(|p| format!("{}: {}", self.label(p.who), p.text)).collect::<Vec<_>>().join("\n\n")
     }
 
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out: Vec<Paragraph> = Vec::new();
-        for s in &self.segments {
+        for s in self.segments.iter().filter(|s| !s.muted) {
             match out.last_mut() {
                 Some(p) if p.who == s.who => {
                     p.text.push(' ');
@@ -122,6 +124,18 @@ impl Transcript {
             }
         }
         out
+    }
+
+    /// Marks Me segments that overlap any muted interval.
+    pub fn mark_muted(&mut self, muted: &[crate::teams::Interval]) {
+        if muted.is_empty() {
+            return;
+        }
+        for s in &mut self.segments {
+            if s.who == Who::Me && muted.iter().any(|i| i.overlaps(s.start_ms, s.end_ms)) {
+                s.muted = true;
+            }
+        }
     }
 
     /// Distinct people in order of first appearance.
@@ -165,20 +179,33 @@ mod tests {
     use super::*;
 
     fn seg(start_ms: u64, who: Who, text: &str) -> Segment {
-        Segment { start_ms, end_ms: start_ms + 1000, who, text: text.into(), words: Vec::new() }
+        Segment { start_ms, end_ms: start_ms + 1000, who, text: text.into(), words: Vec::new(), muted: false }
     }
 
     #[test]
     fn drops_mic_echo_of_others() {
         let t = Transcript::merge(vec![
             vec![
-                Segment { start_ms: 10_400, end_ms: 13_000, who: Who::Me, text: "Vi lanserer appen i november.".into(), words: Vec::new() },
-                Segment { start_ms: 20_000, end_ms: 22_000, who: Who::Me, text: "Det høres bra ut, Kari.".into(), words: Vec::new() },
+                Segment { start_ms: 10_400, end_ms: 13_000, who: Who::Me, text: "Vi lanserer appen i november.".into(), words: Vec::new(), muted: false },
+                Segment { start_ms: 20_000, end_ms: 22_000, who: Who::Me, text: "Det høres bra ut, Kari.".into(), words: Vec::new(), muted: false },
             ],
-            vec![Segment { start_ms: 10_000, end_ms: 12_500, who: Who::Others, text: "Vi lanserer appen i november".into(), words: Vec::new() }],
+            vec![Segment { start_ms: 10_000, end_ms: 12_500, who: Who::Others, text: "Vi lanserer appen i november".into(), words: Vec::new(), muted: false }],
         ]);
         let texts: Vec<&str> = t.segments.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, ["Vi lanserer appen i november", "Det høres bra ut, Kari."]);
+    }
+
+    #[test]
+    fn muted_segments_skip_text_and_paragraphs() {
+        let mut t = Transcript::merge(vec![vec![
+            seg(0, Who::Me, "Hei."),
+            seg(5_000, Who::Me, "hemmelig"),
+            seg(10_000, Who::Others, "Hallo."),
+        ]]);
+        t.mark_muted(&[crate::teams::Interval { start_ms: 4_000, end_ms: 6_000 }]);
+        assert!(t.segments[1].muted);
+        assert_eq!(t.text(), "Meg: Hei.\n\nAndre: Hallo.");
+        assert_eq!(t.paragraphs().len(), 2);
     }
 
     #[test]

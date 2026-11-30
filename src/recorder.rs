@@ -16,15 +16,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::aec::{Aec, DELAY_MAX, DELAY_MIN, estimate_delay};
 use crate::audio::{self, To16k, WavWriter};
-use crate::capture::{self, Mic, System};
+use crate::capture::{self, Mic, Scope, System};
 use crate::config::{Config, meetings_dir};
 use crate::live::{self, Chunker};
 use crate::meeting::{Meeting, Track};
+use crate::teams::{self, CaptureInfo, CaptureScope, LogWatcher, MicGate, MuteTimeline, TeamsEvent, TEAMS_TAP_BUNDLES};
 
 /// Captures both tracks of a meeting to WAV files while it's alive, and transcribes them live.
 pub struct Recorder {
     mic: Option<Mic>,
     system: Option<System>,
+    /// Kept so Teams mode can rebuild the system tap with a new scope.
+    sys_tx: mpsc::Sender<Audio>,
     writers: Vec<JoinHandle<Result<()>>>,
     live: JoinHandle<Result<()>>,
     /// The audio waiting for the live transcriber.
@@ -37,11 +40,22 @@ pub struct Recorder {
     /// Set at stop: the writers finish once their audio stops coming, even if a source never
     /// closes (a mic that disappeared).
     stopping: Arc<AtomicBool>,
+    timeline: Arc<Mutex<MuteTimeline>>,
+    gate: Arc<Mutex<MicGate>>,
+    /// Lives while recording; dropped on stop.
+    _log_watcher: Option<LogWatcher>,
+    teams_mode: bool,
+    ever_teams: bool,
+    meeting_dir: PathBuf,
+    /// Target `on` for a Teams tap switch that already failed; skip retries until `on` changes.
+    teams_tap_gave_up: Option<bool>,
 }
 
 impl Recorder {
     /// `debug` logs how much audio each track receives, every second.
-    pub fn start(meeting: &Meeting, whisper_model: &Path, debug: bool) -> Result<Recorder> {
+    /// `teams_enabled` starts the Teams log watcher; call detection still runs only when the
+    /// recorder loop opts in via `set_teams_mode`.
+    pub fn start(meeting: &Meeting, whisper_model: &Path, debug: bool, teams_enabled: bool) -> Result<Recorder> {
         let (live_tx, live) = live::spawn(whisper_model.to_path_buf(), meeting.dir())?;
         let backlog = live_tx.backlog();
         // The system track is the echo reference for the mic.
@@ -71,8 +85,12 @@ impl Recorder {
         };
         let stopping = Arc::new(AtomicBool::new(false));
         let spoke = Arc::new(AtomicU64::new(capture::now_ns()));
-        let (mic_tx, mic_writer) = track_writer(meeting, Track::Mic, live_tx.clone(), echo, spoke.clone(), stopping.clone(), debug)?;
-        let (sys_tx, sys_writer) = track_writer(meeting, Track::System, live_tx, Echo::Reference(loopback), spoke.clone(), stopping.clone(), debug)?;
+        let timeline = Arc::new(Mutex::new(MuteTimeline::default()));
+        let gate = Arc::new(Mutex::new(MicGate::new(timeline.clone())));
+        let (mic_tx, mic_writer) =
+            track_writer(meeting, Track::Mic, live_tx.clone(), echo, spoke.clone(), stopping.clone(), debug, Some(gate.clone()))?;
+        let (sys_tx, sys_writer) =
+            track_writer(meeting, Track::System, live_tx, Echo::Reference(loopback), spoke.clone(), stopping.clone(), debug, None)?;
         let mic_heard = Arc::new(AtomicU64::new(capture::now_ns()));
         let heard = mic_heard.clone();
         let mic = Mic::start(
@@ -82,19 +100,132 @@ impl Recorder {
             }),
             debug,
         )?;
-        let system = System::start(Box::new(move |s, rate, at| drop(sys_tx.send((s.to_vec(), rate, at)))))?;
+        let sys_tx_cap = sys_tx.clone();
+        let system = System::start(
+            Box::new(move |s, rate, at| drop(sys_tx_cap.send((s.to_vec(), rate, at)))),
+            Scope::Everything,
+        )?;
         // Always logged, so a bad recording can be traced to the device it came from.
         log(&format!("mic: {} ({} Hz, {} ch)", mic.device, mic.rate, mic.channels));
         log(&format!("system audio: tap of everything except heyListen, output device {}", system.device));
-        Ok(Recorder { mic: Some(mic), system: Some(system), writers: vec![mic_writer, sys_writer], live, backlog, mic_heard, spoke, stopping })
+        if teams_enabled {
+            log("teams mode: enabled (config or HEYLISTEN_TEAMS); will scope audio when Teams is in a call");
+        }
+        let log_watcher = if teams_enabled {
+            let events_path = meeting.dir().join("teams.jsonl");
+            Some(LogWatcher::start(meeting.start, timeline.clone(), events_path))
+        } else {
+            None
+        };
+        Ok(Recorder {
+            mic: Some(mic),
+            system: Some(system),
+            sys_tx,
+            writers: vec![mic_writer, sys_writer],
+            live,
+            backlog,
+            mic_heard,
+            spoke,
+            stopping,
+            timeline,
+            gate,
+            _log_watcher: log_watcher,
+            teams_mode: false,
+            ever_teams: false,
+            meeting_dir: meeting.dir(),
+            teams_tap_gave_up: None,
+        })
+    }
+
+    /// Swaps the system tap and mic gate when entering or leaving a Teams call.
+    pub fn set_teams_mode(&mut self, on: bool) {
+        if on == self.teams_mode {
+            self.teams_tap_gave_up = None;
+            return;
+        }
+        if self.teams_tap_gave_up == Some(on) {
+            // Already failed for this target; wait until call status (desired `on`) changes.
+            return;
+        }
+        let scope = if on {
+            Scope::Apps(TEAMS_TAP_BUNDLES.iter().map(|s| (*s).to_string()).collect())
+        } else {
+            Scope::Everything
+        };
+        // Drop the old tap before creating the new one so both never feed sys_tx (duplicate
+        // into the system track and AEC). Gap filling covers the swap.
+        let previous = self.system.take();
+        let tx = self.sys_tx.clone();
+        match System::start(Box::new(move |s, rate, at| drop(tx.send((s.to_vec(), rate, at)))), scope.clone()) {
+            Ok(system) => {
+                drop(previous);
+                self.system = Some(system);
+                self.teams_mode = on;
+                self.ever_teams |= on;
+                self.teams_tap_gave_up = None;
+                // Hold/silence only once unmute-join parity is trusted; until then passthrough.
+                self.gate.lock().unwrap().set_active(on && teams::TRUST_MUTE_PARITY);
+                let capture_scope = if on { CaptureScope::App } else { CaptureScope::System };
+                teams::append_event(
+                    &self.meeting_dir.join("teams.jsonl"),
+                    &TeamsEvent::Mode { teams: on, scope: capture_scope },
+                );
+                if on {
+                    if teams::TRUST_MUTE_PARITY {
+                        log("teams mode: system audio scoped to Teams; mic gate on");
+                    } else {
+                        log("teams mode: system audio scoped to Teams; mic gate off (mute parity untrusted)");
+                    }
+                } else {
+                    log("teams mode: off; system audio is everything again");
+                }
+            }
+            Err(e) => {
+                // Fail open: restore the previous tap rather than sit with no system audio.
+                self.system = previous;
+                self.teams_tap_gave_up = Some(on);
+                log(&format!(
+                    "teams mode: couldn't switch system tap ({e:#}); keeping previous scope (won't retry until call status changes)"
+                ));
+            }
+        }
+    }
+
+    pub fn teams_mode(&self) -> bool {
+        self.teams_mode
+    }
+
+    pub fn muted(&self) -> Option<bool> {
+        if !self.teams_mode {
+            return None;
+        }
+        self.timeline.lock().unwrap().muted
     }
 
     /// Stops capture and waits until both files are complete and the live transcript has caught up.
-    /// Returns whether the live transcript is complete.
-    pub fn stop(mut self) -> Result<bool> {
+    /// Returns whether the live transcript is complete, and whether Teams mode was used.
+    pub fn stop(mut self) -> Result<(bool, bool)> {
+        if self.teams_mode && teams::TRUST_MUTE_PARITY {
+            // Wait until the log watermark passes "now", so muted stretches near the end aren't lost.
+            // Skipped while mute parity is untrusted (mic was never held).
+            log("Waiting for Teams' log…");
+            let deadline = Instant::now() + teams::STOP_WAIT;
+            while Instant::now() < deadline {
+                let wm = self.timeline.lock().unwrap().watermark_ms;
+                // Give the log a moment to flush its 4 KB block after the last mute change.
+                thread::sleep(Duration::from_millis(500));
+                let wm2 = self.timeline.lock().unwrap().watermark_ms;
+                if wm2 == wm && wm > 0 {
+                    break;
+                }
+            }
+        }
         // Dropping the sources drops their senders, which ends the writer threads, which ends
         // the live transcriber once it has worked through its queue.
         self.stopping.store(true, Ordering::SeqCst);
+        let ever_teams = self.ever_teams;
+        // Stop the log watcher before writers finish so the timeline stops updating.
+        drop(self._log_watcher.take());
         let mic = self.mic.take();
         // A mic that disappeared (AirPods put back in their case) went quiet without an error,
         // and closing it can block inside macOS. Leave it: it goes when the recorder exits.
@@ -108,16 +239,16 @@ impl Recorder {
         for w in self.writers.drain(..) {
             w.join().expect("writer thread panicked")?;
         }
-        match self.live.join().expect("live transcriber panicked") {
-            Ok(()) => Ok(true),
+        let live_ok = match self.live.join().expect("live transcriber panicked") {
+            Ok(()) => true,
             Err(e) => {
                 log(&format!("live transcript incomplete: {e:#}"));
-                Ok(false)
+                false
             }
-        }
+        };
+        Ok((live_ok, ever_teams))
     }
 }
-
 /// Samples, their rate, and when the first was captured (`capture::now_ns` clock).
 type Audio = (Vec<f32>, u32, u64);
 
@@ -377,6 +508,7 @@ fn track_writer(
     spoke: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     debug: bool,
+    gate: Option<Arc<Mutex<MicGate>>>,
 ) -> Result<(mpsc::Sender<Audio>, JoinHandle<Result<()>>)> {
     let (tx, rx) = mpsc::channel::<Audio>();
     let mut output = Output { wav: WavWriter::create(&meeting.track_path(track))?, chunker: Chunker::new(track)?, live, echo, spoke };
@@ -391,6 +523,21 @@ fn track_writer(
         let (mut got, mut last_log) = (0usize, Instant::now());
         // When the next sample is due, on the capture clock.
         let mut position_ns = start_ns;
+        // Absolute 16 kHz sample index from the meeting start (mic gate / alignment).
+        let mut sample_i = 0u64;
+        let put = |output: &mut Output, gate: &Option<Arc<Mutex<MicGate>>>, sample_i: &mut u64, samples: &[f32]| -> Result<()> {
+            let released = if let Some(gate) = gate {
+                let mut g = gate.lock().unwrap();
+                g.push(*sample_i, samples)
+            } else {
+                samples.to_vec()
+            };
+            *sample_i += samples.len() as u64;
+            if !released.is_empty() {
+                output.put(&released)?;
+            }
+            Ok(())
+        };
         loop {
             // Normally the loop ends when the source closes. After stop, it also ends once audio
             // stops coming, so a source that never closes can't hold the stop up.
@@ -413,7 +560,7 @@ fn track_writer(
                 log(&format!("{:?}: sample rate changed from {old} Hz to {rate} Hz", track));
                 out.clear();
                 rs.finish(&mut out)?;
-                output.put(&out)?;
+                put(&mut output, &gate, &mut sample_i, &out)?;
                 resampler = Some((To16k::new(rate)?, rate));
             }
             let rs = match &mut resampler {
@@ -437,7 +584,7 @@ fn track_writer(
             }
             rs.push(&samples, &mut out)?;
             position_ns += samples.len() as u64 * 1_000_000_000 / rate as u64;
-            output.put(&out)?;
+            put(&mut output, &gate, &mut sample_i, &out)?;
             if last_flush.elapsed() > Duration::from_secs(1) {
                 output.wav.flush()?;
                 last_flush = Instant::now();
@@ -446,13 +593,18 @@ fn track_writer(
         if let Some((rs, _)) = &mut resampler {
             out.clear();
             rs.finish(&mut out)?;
-            output.put(&out)?;
+            put(&mut output, &gate, &mut sample_i, &out)?;
+        }
+        if let Some(gate) = &gate {
+            let flushed = gate.lock().unwrap().flush();
+            if !flushed.is_empty() {
+                output.put(&flushed)?;
+            }
         }
         output.finish()
     });
     Ok((tx, handle))
 }
-
 /// One timestamped line in the meeting's recorder.log (the recorder's stderr).
 pub fn log(line: &str) {
     eprintln!("[{}] {line}", Local::now().format("%H:%M:%S"));
@@ -471,17 +623,29 @@ struct State {
     /// While recording: seconds since anyone spoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quiet_s: Option<f32>,
+    /// Teams call detected: system audio scoped to Teams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    teams_mode: bool,
+    /// Best-effort mute from the Teams log; absent when unknown or not in Teams mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    muted: Option<bool>,
 }
 
 pub enum Status {
     Idle,
     /// `behind_s`: seconds of audio the live transcript hasn't got to yet. `quiet_s`: seconds
     /// since anyone spoke.
-    Recording { meeting: Meeting, pid: i32, behind_s: f32, quiet_s: f32 },
+    Recording {
+        meeting: Meeting,
+        pid: i32,
+        behind_s: f32,
+        quiet_s: f32,
+        teams_mode: bool,
+        muted: Option<bool>,
+    },
     /// The recorder process is gone without being stopped; its audio is still on disk.
     Died { meeting: Meeting },
 }
-
 fn state_path() -> PathBuf {
     meetings_dir().with_file_name("recorder.json")
 }
@@ -508,9 +672,19 @@ pub fn status() -> Result<Status> {
     let Ok(text) = fs::read_to_string(state_path()) else { return Ok(Status::Idle) };
     let state: State = serde_json::from_str(&text)?;
     let meeting = Meeting::load(&state.meeting)?;
-    Ok(if alive(state.pid) { Status::Recording { meeting, pid: state.pid, behind_s: state.backlog_s.unwrap_or(0.0), quiet_s: state.quiet_s.unwrap_or(0.0) } } else { Status::Died { meeting } })
+    Ok(if alive(state.pid) {
+        Status::Recording {
+            meeting,
+            pid: state.pid,
+            behind_s: state.backlog_s.unwrap_or(0.0),
+            quiet_s: state.quiet_s.unwrap_or(0.0),
+            teams_mode: state.teams_mode,
+            muted: state.muted,
+        }
+    } else {
+        Status::Died { meeting }
+    })
 }
-
 /// Starts a recorder process (`exe __record <id>`) for a new meeting.
 pub fn spawn(exe: &Path, title: String) -> Result<Meeting> {
     match status()? {
@@ -575,7 +749,7 @@ fn launch(exe: &Path, meeting_id: &str, log: &Path) -> Result<()> {
     let mut open = Command::new("open");
     open.args(["-n", "-g", "-a"]).arg(&app);
     // `open` doesn't pass on the environment; the recorder needs to find the same config.
-    for var in ["XDG_CONFIG_HOME", "HEYLISTEN_DEBUG"] {
+    for var in ["XDG_CONFIG_HOME", "HEYLISTEN_DEBUG", "HEYLISTEN_TEAMS"] {
         if let Some(value) = std::env::var_os(var) {
             open.arg("--env").arg(format!("{var}={}", value.to_string_lossy()));
         }
@@ -663,12 +837,21 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     let _awake = crate::awake::Activity::begin("Recording a meeting");
-    let mut state = State { pid: std::process::id() as i32, meeting: meeting.id.clone(), backlog_s: None, quiet_s: None };
+    let mut state = State {
+        pid: std::process::id() as i32,
+        meeting: meeting.id.clone(),
+        backlog_s: None,
+        quiet_s: None,
+        teams_mode: false,
+        muted: None,
+    };
     write_state(&state)?;
-    let recorder = Recorder::start(&meeting, &config.whisper_model, config.debug).context("can't start recording")?;
+    let mut recorder =
+        Recorder::start(&meeting, &config.whisper_model, config.debug, config.teams_mode).context("can't start recording")?;
     RECORDING.store(true, Ordering::SeqCst);
     let mut next_report = Instant::now() + BACKLOG_EVERY;
     let mut next_state = Instant::now();
+    let mut next_teams = Instant::now();
     let mut mic_quiet = false;
     let mut stop_asked = false;
     while !STOP.load(Ordering::SeqCst) {
@@ -679,12 +862,19 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
             log(if quiet { "mic: no audio for 5 s (disconnected, or taken by another app?)" } else { "mic: audio again" });
             mic_quiet = quiet;
         }
+        // Opt-in Teams mode: check about once a second whether modulehost is in a call.
+        if config.teams_mode && Instant::now() >= next_teams {
+            recorder.set_teams_mode(teams::in_call());
+            next_teams += Duration::from_secs(1);
+        }
         // Whether this Mac keeps up: what's left at stop has to be transcribed before the note.
         // In the state file for the menu and `status`, and in the log for problem reports.
         let quiet_s = capture::now_ns().saturating_sub(recorder.spoke.load(Ordering::Relaxed)) as f32 / 1e9;
         if Instant::now() >= next_state {
             state.backlog_s = Some(recorder.backlog.seconds());
             state.quiet_s = Some(quiet_s);
+            state.teams_mode = recorder.teams_mode();
+            state.muted = recorder.muted();
             let _ = write_state(&state);
             next_state += Duration::from_secs(5);
         }
@@ -717,12 +907,25 @@ pub fn run(config: &Config, meeting_id: &str) -> Result<()> {
             }
         })
     };
-    meeting.live_complete = recorder.stop()?;
+    let (live_ok, ever_teams) = recorder.stop()?;
+    meeting.live_complete = live_ok;
+    let end_ms = (meeting.end - meeting.start).num_milliseconds().max(0) as u64;
+    let events = meeting.dir().join("teams.jsonl");
+    let (muted, unconfirmed) = teams::load_capture_from_events(&events, end_ms).unwrap_or_default();
+    // Cap-forced releases are only in the gate; they aren't re-read here. Frontmatter still
+    // gets log-based unconfirmed stretches.
+    if ever_teams {
+        meeting.source_app = Some("teams".into());
+        meeting.capture = Some(CaptureInfo {
+            scope: CaptureScope::App,
+            muted,
+            unconfirmed,
+        });
+    }
     finished.store(true, Ordering::SeqCst);
     let _ = reporter.join();
     meeting.save()
 }
-
 /// How often the live transcript's backlog is logged while recording.
 const BACKLOG_EVERY: Duration = Duration::from_secs(60);
 /// A mic silent for this long is logged: it normally delivers audio every few milliseconds.

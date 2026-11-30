@@ -171,10 +171,21 @@ fn report(config: &Config) -> Result<ExitCode> {
 fn status() -> Result<ExitCode> {
     match recorder::status()? {
         RecorderStatus::Idle => println!("Idle"),
-        RecorderStatus::Recording { meeting, behind_s, quiet_s, .. } => {
+        RecorderStatus::Recording { meeting, behind_s, quiet_s, teams_mode, muted, .. } => {
             let secs = (chrono::Local::now() - meeting.start).num_seconds();
             let elapsed = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-            println!("Recording '{}' for {elapsed} ({})", meeting.title, meeting.id);
+            let mut extras = Vec::new();
+            if teams_mode {
+                extras.push("Teams mode");
+                // Only show muted/unmuted when direction is trusted (Some); omit when unconfirmed.
+                match muted {
+                    Some(true) => extras.push("muted"),
+                    Some(false) => extras.push("unmuted"),
+                    None => {}
+                }
+            }
+            let suffix = if extras.is_empty() { String::new() } else { format!(" · {}", extras.join(" · ")) };
+            println!("Recording '{}' for {elapsed} ({}){suffix}", meeting.title, meeting.id);
             if behind_s >= recorder::BEHIND_WARNING_S {
                 println!("{}", recorder::behind_warning(behind_s));
             }

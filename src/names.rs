@@ -181,7 +181,9 @@ mod tests {
         let segments = lines
             .iter()
             .enumerate()
-            .map(|(i, (n, text))| Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: Who::Speaker(*n), text: text.to_string(), words: Vec::new() })
+            .map(|(i, (n, text))| {
+                Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: Who::Speaker(*n), text: text.to_string(), words: Vec::new(), muted: false }
+            })
             .collect();
         Transcript { segments, ..Default::default() }.paragraphs()
     }
@@ -237,7 +239,9 @@ mod tests {
         let segments = lines
             .iter()
             .enumerate()
-            .map(|(i, (n, text))| Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: Who::Speaker(*n), text: text.to_string(), words: Vec::new() })
+            .map(|(i, (n, text))| {
+                Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: Who::Speaker(*n), text: text.to_string(), words: Vec::new(), muted: false }
+            })
             .collect();
         let paragraphs = Transcript { segments, ..Default::default() }.paragraphs();
         assert!(candidates(&paragraphs).is_empty());
@@ -248,7 +252,9 @@ mod tests {
         let segments = lines
             .iter()
             .enumerate()
-            .map(|(i, (who, text))| Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: *who, text: text.to_string(), words: Vec::new() })
+            .map(|(i, (who, text))| {
+                Segment { start_ms: i as u64 * 1000, end_ms: i as u64 * 1000 + 900, who: *who, text: text.to_string(), words: Vec::new(), muted: false }
+            })
             .collect();
         Transcript { segments, ..Default::default() }.paragraphs()
     }

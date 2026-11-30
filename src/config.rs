@@ -32,6 +32,10 @@ pub struct Config {
     /// Keeps recordings (like `keep_audio`) and logs details to each meeting's recorder.log.
     /// On by default while heyListen is being tuned. HEYLISTEN_DEBUG=1 turns it on too.
     pub debug: bool,
+    /// Opt-in Teams mode: while in a Teams call, scope system audio to Teams and watch the
+    /// mute log. Off by default so releases keep today's capture behaviour. HEYLISTEN_TEAMS=1
+    /// turns it on too.
+    pub teams_mode: bool,
 }
 
 /// Kept audio is deleted after this many days, whatever the settings: it's only there to
@@ -48,6 +52,7 @@ impl Default for Config {
             ollama_url: "http://localhost:11434".into(),
             keep_audio: false,
             debug: true,
+            teams_mode: false,
         }
     }
 }
@@ -86,6 +91,9 @@ impl Config {
         config.notes_dir = expand_home(&config.notes_dir);
         config.whisper_model = expand_home(&config.whisper_model);
         config.debug |= std::env::var_os("HEYLISTEN_DEBUG").is_some();
+        if let Some(on) = env_flag_override("HEYLISTEN_TEAMS") {
+            config.teams_mode = on;
+        }
         Ok(config)
     }
 
@@ -175,6 +183,17 @@ fn home() -> PathBuf {
     dirs::home_dir().expect("no home directory")
 }
 
+/// `HEYLISTEN_TEAMS=0` / `false` / `off` / `no` disables; any other set value enables.
+/// Unset → `None` (leave config file value).
+fn env_flag_override(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    Some(env_flag_truthy(&v))
+}
+
+fn env_flag_truthy(v: &str) -> bool {
+    !matches!(v, "0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+}
+
 fn expand_home(path: &Path) -> PathBuf {
     match path.strip_prefix("~") {
         Ok(rest) => home().join(rest),
@@ -194,7 +213,30 @@ mod tests {
 
     #[test]
     fn default_config_parses() {
-        toml::from_str::<Config>(DEFAULT_CONFIG).unwrap();
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(!c.teams_mode, "Teams mode must ship off by default");
+    }
+
+    #[test]
+    fn missing_teams_mode_key_defaults_off() {
+        let c: Config = toml::from_str("notes_dir = \"~/Desktop\"").unwrap();
+        assert!(!c.teams_mode);
+    }
+
+    #[test]
+    fn teams_mode_true_parses() {
+        let c: Config = toml::from_str("teams_mode = true").unwrap();
+        assert!(c.teams_mode);
+    }
+
+    #[test]
+    fn heylisten_teams_env_zero_disables() {
+        assert!(!super::env_flag_truthy("0"));
+        assert!(!super::env_flag_truthy("false"));
+        assert!(!super::env_flag_truthy("off"));
+        assert!(super::env_flag_truthy("1"));
+        assert!(super::env_flag_truthy(""));
+        assert!(super::env_flag_truthy("true"));
     }
 
     #[test]

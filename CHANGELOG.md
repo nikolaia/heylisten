@@ -2,6 +2,11 @@
 
 What changed in each release. Each release's GitHub page shows its section from this file.
 
+## [Unreleased]
+
+### Added
+- **Teams mode (opt-in).** During a Teams call, system audio is scoped to Teams only; notes get `source_app: teams` and `capture` frontmatter. Off by default (`teams_mode = false`); enable with that config key or `HEYLISTEN_TEAMS=1`. Mute-log watching and a mic gate are wired, but silencing stays off until unmuted-join log parity is confirmed (`TRUST_MUTE_PARITY`). See `docs/adr/0006-teams-mode.md`.
+
 ## [0.1.4] - 2026-10-28
 
 Much faster notes after a long or interrupted meeting, and a reminder when you forget to stop.

@@ -51,3 +51,11 @@ _Avoid_: Daemon, server, worker
 **Viewer**:
 Anything that attaches to the recorder to show or control a meeting (the terminal view, status, a future tray app). It never owns the meeting.
 _Avoid_: Client, UI, frontend
+
+**Teams mode**:
+Automatic while a Teams call is in progress: the system track is scoped to Teams audio only, and the mic may be gated from Teams' local mute log. Shown in status and the tray as "Teams mode".
+_Avoid_: Call mode (too vague), Teams recording
+
+**Muted**:
+In Teams mode, the best-effort state of the user's mute in Teams (from the log). When direction is unconfirmed, status omits muted/unmuted and stretches are marked `unconfirmed` in the note's `capture` frontmatter.
+_Avoid_: Paused, silenced (those mean heyListen stopped the mic by hand)

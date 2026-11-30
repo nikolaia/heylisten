@@ -1,9 +1,9 @@
 //! System audio on macOS 14.4+: a Core Audio process tap of everything except this process,
-//! read through a private aggregate device. No virtual drivers needed.
+//! or of selected app bundle IDs, read through a private aggregate device. No virtual drivers needed.
 
 use std::ffi::{CStr, c_void};
 use std::mem::{MaybeUninit, size_of};
-use std::ptr::{NonNull, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 
 use anyhow::{Result, bail};
 use objc2::AnyThread;
@@ -14,7 +14,7 @@ use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, Audio
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
 
-use super::{RateCheck, Sink, downmix};
+use super::{RateCheck, Scope, Sink, downmix};
 
 pub struct System {
     tap: AudioObjectID,
@@ -22,6 +22,7 @@ pub struct System {
     proc_id: AudioDeviceIOProcID,
     ctx: *mut Ctx,
     pub device: String,
+    pub scope: Scope,
 }
 
 struct Ctx {
@@ -33,15 +34,29 @@ struct Ctx {
 }
 
 impl System {
-    pub fn start(sink: Sink) -> Result<System> {
+    pub fn start(sink: Sink, scope: Scope) -> Result<System> {
         // Cleanup on early return is handled by Drop.
-        let mut sys = System { tap: 0, aggregate: 0, proc_id: None, ctx: null_mut(), device: String::new() };
+        let mut sys = System { tap: 0, aggregate: 0, proc_id: None, ctx: null_mut(), device: String::new(), scope: scope.clone() };
         unsafe {
-            let me: AudioObjectID = get(kAudioObjectSystemObject as _, kAudioHardwarePropertyTranslatePIDToProcessObject, Some(std::process::id() as i32))?;
-            let excluded = if me == 0 { NSArray::new() } else { NSArray::from_retained_slice(&[NSNumber::new_u32(me)]) };
-            let desc = CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &excluded);
+            let desc = match &scope {
+                Scope::Everything => {
+                    let me: AudioObjectID =
+                        get(kAudioObjectSystemObject as _, kAudioHardwarePropertyTranslatePIDToProcessObject, Some(std::process::id() as i32))?;
+                    let excluded = if me == 0 { NSArray::new() } else { NSArray::from_retained_slice(&[NSNumber::new_u32(me)]) };
+                    CATapDescription::initStereoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &excluded)
+                }
+                Scope::Apps(bundles) => {
+                    let processes = process_ids_for_bundles(bundles)?;
+                    if processes.is_empty() {
+                        bail!("no Core Audio process objects for {}; is the app playing audio?", bundles.join(", "));
+                    }
+                    let numbers: Vec<_> = processes.iter().map(|&id| NSNumber::new_u32(id)).collect();
+                    CATapDescription::initStereoMixdownOfProcesses(CATapDescription::alloc(), &NSArray::from_retained_slice(&numbers))
+                }
+            };
             desc.setPrivate(true);
             desc.setMuteBehavior(CATapMuteBehavior::Unmuted);
+            // Prefer process-object IDs (macOS 14.4+) over setBundleIDs (macOS 26+ only).
             check(AudioHardwareCreateProcessTap(Some(&desc), &mut sys.tap), "create the system audio tap")?;
 
             let format: AudioStreamBasicDescription = get(sys.tap, kAudioTapPropertyFormat, None)?;
@@ -159,8 +174,76 @@ fn dict(pairs: &[(&CStr, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyObj
     NSDictionary::from_slices(&keys, &values)
 }
 
+/// Process object IDs whose bundle ID equals or is a helper under any of `bundles`.
+pub fn process_ids_for_bundles(bundles: &[String]) -> Result<Vec<AudioObjectID>> {
+    let mut ids = Vec::new();
+    for object_id in process_object_list()? {
+        let Some(bundle) = process_bundle_id(object_id) else { continue };
+        if bundles.iter().any(|b| bundle.eq_ignore_ascii_case(b) || bundle.to_lowercase().starts_with(&format!("{}.", b.to_lowercase()))) {
+            ids.push(object_id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Whether a process with this exact bundle ID has both input and output audio running.
+pub fn process_io_running(bundle_id: &str) -> Result<bool> {
+    for object_id in process_object_list()? {
+        let Some(bundle) = process_bundle_id(object_id) else { continue };
+        if !bundle.eq_ignore_ascii_case(bundle_id) {
+            continue;
+        }
+        let input: u32 = unsafe { get(object_id, kAudioProcessPropertyIsRunningInput, None) }.unwrap_or(0);
+        let output: u32 = unsafe { get(object_id, kAudioProcessPropertyIsRunningOutput, None) }.unwrap_or(0);
+        if input != 0 && output != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn process_object_list() -> Result<Vec<AudioObjectID>> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut size = 0u32;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject as AudioObjectID, NonNull::from(&address), 0, null(), NonNull::from(&mut size))
+    };
+    check(status, "list Core Audio process objects")?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if size as usize % size_of::<AudioObjectID>() != 0 {
+        bail!("invalid process object list size");
+    }
+    let count = size as usize / size_of::<AudioObjectID>();
+    let mut ids = vec![0u32; count];
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject as AudioObjectID,
+            NonNull::from(&address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+            NonNull::new(ids.as_mut_ptr()).unwrap().cast(),
+        )
+    };
+    check(status, "read Core Audio process objects")?;
+    Ok(ids.into_iter().filter(|&id| id != 0).collect())
+}
+
+fn process_bundle_id(object_id: AudioObjectID) -> Option<String> {
+    let pointer: *const CFString = unsafe { get(object_id, kAudioProcessPropertyBundleID, None) }.ok()?;
+    let ptr = NonNull::new(pointer as *mut CFString)?;
+    let name = unsafe { CFRetained::from_raw(ptr) }.to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
 /// Reads a fixed-size global property, with an optional i32 qualifier.
-unsafe fn get<T>(object: AudioObjectID, selector: AudioObjectPropertySelector, qualifier: Option<i32>) -> Result<T> {
+pub(crate) unsafe fn get<T>(object: AudioObjectID, selector: AudioObjectPropertySelector, qualifier: Option<i32>) -> Result<T> {
     let address = AudioObjectPropertyAddress {
         mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
