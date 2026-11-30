@@ -1,0 +1,146 @@
+# Rolling Nightly prerelease: when main moves, build heyListen.app and publish
+# under the movable `nightly` tag so
+# https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip
+# always points at the latest nightly zip.
+#
+# A cheap ubuntu check compares main HEAD to the nightly tag first; the macOS
+# runner only starts when main moved (or workflow_dispatch with force=true).
+#
+# Every action is pinned to a full commit SHA, so a moved tag can't change what runs here.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 1 * * *" # 01:00 UTC = 02:00 Europe/Oslo (standard time)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force build even if the nightly tag already points at main HEAD
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-prerelease
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      previous_sha: ${{ steps.decide.outputs.previous_sha }}
+    steps:
+      - name: Compare main HEAD with nightly tag
+        id: decide
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          REMOTE="https://github.com/${REPO}.git"
+
+          MAIN_SHA=$(git ls-remote "$REMOTE" refs/heads/main | awk '{print $1}')
+          test -n "$MAIN_SHA"
+
+          # Prefer the peeled commit for annotated tags (…^{}); else the lightweight SHA.
+          NIGHTLY_SHA=$(git ls-remote "$REMOTE" 'refs/tags/nightly^{}' | awk '{print $1}')
+          if [[ -z "$NIGHTLY_SHA" ]]; then
+            NIGHTLY_SHA=$(git ls-remote "$REMOTE" refs/tags/nightly | awk '{print $1}')
+          fi
+
+          echo "main=$MAIN_SHA"
+          echo "nightly=${NIGHTLY_SHA:-<none>}"
+          echo "force=$FORCE"
+
+          {
+            echo "sha=$MAIN_SHA"
+            echo "previous_sha=${NIGHTLY_SHA:-}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$FORCE" == "true" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Force build requested; will run macOS job."
+          elif [[ -z "${NIGHTLY_SHA:-}" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "No nightly tag yet; will run macOS job."
+          elif [[ "$MAIN_SHA" != "$NIGHTLY_SHA" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "main moved since nightly; will run macOS job."
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "main already at nightly; skipping macOS build."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: write # move nightly tag + create/update the Nightly prerelease
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install cmake
+        run: command -v cmake || brew install cmake
+
+      - name: Build heyListen.app
+        run: scripts/bundle-macos.sh
+      - name: Checksum
+        run: cd target && shasum -a 256 heyListen-macos-arm64.zip | tee SHA256SUMS
+
+      - name: Nightly release notes
+        env:
+          PREV: ${{ needs.check.outputs.previous_sha }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Nightly build of \`${SHA}\` ($(date -u +'%Y-%m-%d %H:%M UTC'))."
+            echo
+            if [[ -n "${PREV}" && "${PREV}" != "${SHA}" ]]; then
+              echo "### Changes since previous nightly (\`${PREV:0:7}\`)"
+              echo
+              git log --pretty=format:'- %s (%h)' "${PREV}..${SHA}"
+              echo
+            elif [[ -z "${PREV}" ]]; then
+              echo "First nightly build."
+            else
+              echo "Rebuild of the same commit (forced)."
+            fi
+          } > target/NIGHTLY_NOTES.md
+
+      - name: Point nightly tag at this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          if gh api "repos/${REPO}/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${REPO}/git/refs/tags/nightly" \
+              -f sha="$SHA" -F force=true
+          else
+            gh api --method POST "repos/${REPO}/git/refs" \
+              -f ref="refs/tags/nightly" -f sha="$SHA"
+          fi
+
+      - name: Publish Nightly prerelease
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          tag_name: nightly
+          name: Nightly
+          prerelease: true
+          make_latest: false
+          files: |
+            target/heyListen-macos-arm64.zip
+            target/SHA256SUMS
+          body_path: target/NIGHTLY_NOTES.md
