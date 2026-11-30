@@ -189,8 +189,9 @@ impl Recorder {
     /// Stops capture and waits until both files are complete and the live transcript has caught up.
     /// Returns whether the live transcript is complete, and whether Teams mode was used.
     pub fn stop(mut self) -> Result<(bool, bool)> {
-        if self.teams_mode {
+        if self.teams_mode && teams::TRUST_MUTE_PARITY {
             // Wait until the log watermark passes "now", so muted stretches near the end aren't lost.
+            // Skipped while mute parity is untrusted (mic was never held).
             log("Waiting for Teams' log…");
             let deadline = Instant::now() + teams::STOP_WAIT;
             let stop_ms = {
