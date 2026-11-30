@@ -116,7 +116,7 @@ impl Transcriber {
                 .map(|(at_ms, bytes)| Word { at_ms, text: String::from_utf8_lossy(&bytes).trim().to_string() })
                 .filter(|w| !w.text.is_empty())
                 .collect();
-            segments.push(Segment { start_ms: at(s.start_timestamp()), end_ms: at(s.end_timestamp()), who, text, words });
+            segments.push(Segment { start_ms: at(s.start_timestamp()), end_ms: at(s.end_timestamp()), who, text, words, muted: false });
         }
         Ok(segments)
     }

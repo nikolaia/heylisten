@@ -159,7 +159,7 @@ pub fn split(transcript: &Transcript, budget_chars: usize) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current: Vec<Segment> = Vec::new();
     let mut len = 0;
-    for s in &transcript.segments {
+    for s in transcript.segments.iter().filter(|s| !s.muted) {
         let cost = s.text.len() + 16; // + speaker label and newlines
         if len + cost > budget_chars && !current.is_empty() {
             parts.push(render(std::mem::take(&mut current)));
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn splits_long_monologues() {
         let segments: Vec<Segment> = (0..10)
-            .map(|i| Segment { start_ms: i * 1000, end_ms: i * 1000 + 900, who: Who::Others, text: "x".repeat(84), words: Vec::new() })
+            .map(|i| Segment { start_ms: i * 1000, end_ms: i * 1000 + 900, who: Who::Others, text: "x".repeat(84), words: Vec::new(), muted: false })
             .collect();
         let transcript = Transcript { segments, ..Default::default() };
         let parts = split(&transcript, 300);

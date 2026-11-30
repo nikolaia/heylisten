@@ -214,12 +214,23 @@ The build downloads sherpa-onnx and small speaker-recognition and voice-detectio
 | After stop: summary | ~30–60 s (one pass; meetings over ~2.5 h are summarized in parts) |
 | Peak memory | ~10 GB while summarizing (mostly the 7 GB summary model), ~1.6 GB while recording |
 
+## Teams mode
+
+During a Microsoft Teams call, heyListen switches automatically:
+
+1. **System track:** only Teams (other apps' audio is left out).
+2. **Mic track:** prepared to wait on Teams' local mute log so muted stretches can be silenced without Accessibility or Screen Recording. Until an unmuted-join log check confirms mute direction, the mic is **kept** and uncertain stretches are marked `capture.unconfirmed` in the note (safe default).
+3. **Note frontmatter:** `source_app: teams` and `capture.scope: app`, plus muted/unconfirmed intervals when known.
+
+Status and the menu show **Teams mode** (and muted/unmuted when the log direction is trusted). Start and stop stay manual.
+
 ## 🗺️ Status
 
 | | |
 |---|---|
 | Menu bar app with first-run setup, recent notes, notes location | ✅ macOS |
 | Mic + system audio, live transcript, echo cancellation | ✅ macOS |
+| Teams mode (app-scoped system audio + `source_app`) | ✅ macOS (mute silencing waits on log-parity confirmation) |
 | Speakers, including several people on one mic | ✅ |
 | Norwegian summary, built in (llama.cpp) or via Ollama | ✅ (built-in engine: Apple Silicon only so far) |
 | Linux (PipeWire recording, tray via AppIndicator) | 🚧 not implemented or tested yet |

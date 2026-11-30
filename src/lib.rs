@@ -18,6 +18,7 @@ pub mod recorder;
 pub mod report;
 pub mod setup;
 pub mod summarize;
+pub mod teams;
 pub mod transcribe;
 pub mod transcript;
 pub mod vad;

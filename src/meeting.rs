@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio;
 use crate::config::{AUDIO_KEPT_DAYS, meetings_dir};
+use crate::teams::CaptureInfo;
 use crate::transcript::Who;
 
 /// One meeting and its folder: `<meetings_dir>/<id>/` holding `meeting.json`, track WAVs and `transcript.json`.
@@ -22,8 +23,13 @@ pub struct Meeting {
     /// The note written for this meeting, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<PathBuf>,
+    /// Call app that shaped capture (e.g. `teams`), from process signals—not window titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    /// How audio was captured and any mute/unconfirmed stretches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureInfo>,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Track {
     Mic,
@@ -112,7 +118,16 @@ impl Meeting {
         let base = start.format("%Y-%m-%d-%H%M%S").to_string();
         for n in 1..100 {
             let id = if n == 1 { base.clone() } else { format!("{base}-{n}") };
-            let meeting = Meeting { id, title: title.clone(), start, end: start, live_complete: false, note: None };
+            let meeting = Meeting {
+                id,
+                title: title.clone(),
+                start,
+                end: start,
+                live_complete: false,
+                note: None,
+                source_app: None,
+                capture: None,
+            };
             if !meeting.dir().exists() {
                 fs::create_dir_all(meeting.dir())?;
                 meeting.save()?;
@@ -159,7 +174,8 @@ mod tests {
         for (id, ended) in [("old", now - Duration::days(8)), ("new", now - Duration::days(2))] {
             let m = dir.join(id);
             fs::create_dir_all(&m).unwrap();
-            let meeting = Meeting { id: id.into(), title: id.into(), start: ended, end: ended, live_complete: true, note: None };
+            let meeting =
+                Meeting { id: id.into(), title: id.into(), start: ended, end: ended, live_complete: true, note: None, source_app: None, capture: None };
             fs::write(m.join("meeting.json"), serde_json::to_string(&meeting).unwrap()).unwrap();
             fs::write(m.join("mic.wav"), b"x").unwrap();
             fs::write(m.join("mic-raw.wav"), b"x").unwrap();

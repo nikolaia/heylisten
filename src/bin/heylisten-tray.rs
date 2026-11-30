@@ -89,6 +89,10 @@ struct Tray {
     behind_s: f32,
     /// While recording: seconds since anyone spoke.
     quiet_s: f32,
+    /// Teams call detected while recording.
+    teams_mode: bool,
+    /// Best-effort mute from the Teams log.
+    muted: Option<bool>,
     /// Whether this quiet stretch has had its reminder.
     reminded: bool,
     /// For stopping by itself after a long quiet.
@@ -212,6 +216,8 @@ fn run() -> Result<()> {
                     state: State::Idle,
                     behind_s: 0.0,
                     quiet_s: 0.0,
+                    teams_mode: false,
+                    muted: None,
                     reminded: false,
                     proxy: proxy.clone(),
                     needs: None,
@@ -363,13 +369,23 @@ impl Tray {
                 log(&format!("recorder for {} stopped unexpectedly; see recorder.log in its meeting folder", meeting.id));
             }
             self.state = match status {
-                Ok(Status::Recording { meeting, behind_s, quiet_s, .. }) => {
+                Ok(Status::Recording { meeting, behind_s, quiet_s, teams_mode, muted, .. }) => {
                     self.behind_s = behind_s;
                     self.quiet_s = quiet_s;
+                    self.teams_mode = teams_mode;
+                    self.muted = muted;
                     State::Recording(meeting)
                 }
-                Ok(Status::Died { meeting }) => State::Died(meeting),
-                _ => State::Idle,
+                Ok(Status::Died { meeting }) => {
+                    self.teams_mode = false;
+                    self.muted = None;
+                    State::Died(meeting)
+                }
+                _ => {
+                    self.teams_mode = false;
+                    self.muted = None;
+                    State::Idle
+                }
             };
         }
         self.remind_or_stop(config);
@@ -415,7 +431,15 @@ impl Tray {
                 set_text(&self.items.stop, "Stop and make note");
                 set_text(&self.items.stop_quick, "Stop with transcript only");
                 let quiet = (self.quiet_s >= recorder::REMIND_AFTER_S).then(|| format!("no one has spoken for {}", recorder::describe_seconds(self.quiet_s)));
-                let detail = [Some(elapsed(m)), quiet, behind].into_iter().flatten().collect::<Vec<_>>().join(", ");
+                let teams = self.teams_mode.then(|| {
+                    match self.muted {
+                        Some(true) => "Teams mode · muted",
+                        Some(false) => "Teams mode · unmuted",
+                        None => "Teams mode",
+                    }
+                    .to_string()
+                });
+                let detail = [Some(elapsed(m)), teams, quiet, behind].into_iter().flatten().collect::<Vec<_>>().join(", ");
                 (format!("Recording \u{201c}{}\u{201d}", m.title), Some(detail), vec![&self.items.stop, &self.items.stop_quick])
             }
             State::Died(m) => {

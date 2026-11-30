@@ -40,12 +40,38 @@ pub fn render(meeting: &Meeting, transcript: &Transcript, transcription_model: &
             let _ = writeln!(out, "    evidence: {}", serde_json::to_string(&naming.evidence).unwrap());
         }
     }
+    if let Some(app) = &meeting.source_app {
+        let _ = writeln!(out, "source_app: {app}");
+    }
+    if let Some(capture) = &meeting.capture {
+        let _ = writeln!(out, "# Capture scope and mute stretches (Teams mode silences the mic while muted when direction is trusted).");
+        let _ = writeln!(out, "capture:");
+        let scope = match capture.scope {
+            crate::teams::CaptureScope::App => "app",
+            crate::teams::CaptureScope::System => "system",
+        };
+        let _ = writeln!(out, "  scope: {scope}");
+        if !capture.muted.is_empty() {
+            let _ = writeln!(out, "  muted: [{}]", capture.muted.iter().map(|i| format!("\"{}\"", i.format_clock())).collect::<Vec<_>>().join(", "));
+        }
+        if !capture.unconfirmed.is_empty() {
+            let _ = writeln!(
+                out,
+                "  unconfirmed: [{}]",
+                capture.unconfirmed.iter().map(|i| format!("\"{}\"", i.format_clock())).collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
     let _ = writeln!(out, "type: meeting");
     let _ = writeln!(out, "transcription_model: {transcription_model}");
     if let Some(summary) = summary {
         let _ = writeln!(out, "summary_model: {}", summary.model);
     }
-    let _ = writeln!(out, "tags: [møte]");
+    let mut tags = vec!["møte".to_string()];
+    if meeting.source_app.as_deref() == Some("teams") {
+        tags.push("teams".into());
+    }
+    let _ = writeln!(out, "tags: [{}]", tags.join(", "));
     let _ = writeln!(out, "---\n");
 
     if let Some(summary) = summary {
@@ -53,12 +79,20 @@ pub fn render(meeting: &Meeting, transcript: &Transcript, transcription_model: &
     }
 
     let _ = writeln!(out, "## Transkripsjon\n");
+    // Placeholders for muted stretches, then ordinary paragraphs (muted segments omitted).
+    let mut muted_shown = std::collections::BTreeSet::new();
+    if let Some(capture) = &meeting.capture {
+        for interval in &capture.muted {
+            muted_shown.insert(interval.start_ms);
+            let _ = writeln!(out, "*(dempet {})*\n", interval.format_clock());
+        }
+    }
+    let _ = muted_shown;
     for p in transcript.paragraphs() {
         let _ = writeln!(out, "**{}** [{}]\n{}\n", transcript.label(p.who), timestamp(p.start_ms), p.text);
     }
     out
 }
-
 /// Takes the "## Tittel" section out of a summary and returns the title in it, if it's a
 /// sensible one: one line, at most `MAX_TITLE` characters, without quotes or Markdown.
 pub fn take_title(summary: &mut String) -> Option<String> {
@@ -159,10 +193,12 @@ mod tests {
             end: Local.with_ymd_and_hms(2026, 10, 1, 9, 47, 0).unwrap(),
             live_complete: false,
             note: None,
+            source_app: None,
+            capture: None,
         };
         let transcript = Transcript::merge(vec![vec![
-            Segment { start_ms: 4_000, end_ms: 6_000, who: Who::Me, text: "Hei.".into(), words: Vec::new() },
-            Segment { start_ms: 3_725_000, end_ms: 3_726_000, who: Who::Speaker(1), text: "Hallo.".into(), words: Vec::new() },
+            Segment { start_ms: 4_000, end_ms: 6_000, who: Who::Me, text: "Hei.".into(), words: Vec::new(), muted: false },
+            Segment { start_ms: 3_725_000, end_ms: 3_726_000, who: Who::Speaker(1), text: "Hallo.".into(), words: Vec::new(), muted: false },
         ]]);
         let summary = Summary { model: "borealis-12b".into(), text: "## Sammendrag\nKort.\n".into() };
         let note = render(&meeting, &transcript, "nb-whisper-large-q5_0", Some(&summary));
@@ -173,6 +209,39 @@ mod tests {
         assert!(note.contains("---\n\n## Sammendrag\nKort.\n\n## Transkripsjon\n"));
         assert!(note.contains("**Meg** [00:00:04]\nHei.\n"));
         assert!(note.contains("**Taler 1** [01:02:05]\nHallo.\n"));
+    }
+
+    #[test]
+    fn renders_teams_capture_frontmatter_and_muted_placeholder() {
+        use crate::teams::{CaptureInfo, CaptureScope, Interval};
+        let meeting = Meeting {
+            id: "x".into(),
+            title: "Standup".into(),
+            start: Local.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap(),
+            end: Local.with_ymd_and_hms(2026, 10, 1, 9, 30, 0).unwrap(),
+            live_complete: true,
+            note: None,
+            source_app: Some("teams".into()),
+            capture: Some(CaptureInfo {
+                scope: CaptureScope::App,
+                muted: vec![Interval { start_ms: 12_030, end_ms: 14_400 }],
+                unconfirmed: vec![],
+            }),
+        };
+        let transcript = Transcript::merge(vec![vec![Segment {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            who: Who::Me,
+            text: "Hei.".into(),
+            words: Vec::new(),
+            muted: false,
+        }]]);
+        let note = render(&meeting, &transcript, "nb-whisper-large-q5_0", None);
+        assert!(note.contains("source_app: teams\n"));
+        assert!(note.contains("scope: app\n"));
+        assert!(note.contains("muted: [\"00:00:12–00:00:14\"]\n"));
+        assert!(note.contains("tags: [møte, teams]\n"));
+        assert!(note.contains("*(dempet 00:00:12–00:00:14)*\n"));
     }
 
     #[test]
@@ -206,6 +275,8 @@ mod tests {
             end: Local.with_ymd_and_hms(2026, 10, 1, 9, 30, 0).unwrap(),
             live_complete: false,
             note: None,
+            source_app: None,
+            capture: None,
         };
         assert!(has_default_title(&meeting));
         meeting.title = "Møte med kunden".into();
