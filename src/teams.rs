@@ -736,4 +736,10 @@ mod tests {
         t.apply_leave(200, "aaa");
         assert!(!t.in_meeting);
     }
+
+    #[test]
+    fn load_capture_missing_jsonl_is_none() {
+        // Toggle off: no watcher → no teams.jsonl → stop path must stay a no-op.
+        assert!(load_capture_from_events(Path::new("/no/such/heylisten-teams.jsonl"), 1_000).is_none());
+    }
 }

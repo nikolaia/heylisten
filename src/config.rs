@@ -211,6 +211,12 @@ mod tests {
     }
 
     #[test]
+    fn teams_mode_true_parses() {
+        let c: Config = toml::from_str("teams_mode = true").unwrap();
+        assert!(c.teams_mode);
+    }
+
+    #[test]
     fn old_vault_key_still_works() {
         let c: Config = toml::from_str("vault = \"~/Notes\"").unwrap();
         assert_eq!(c.notes_dir, PathBuf::from("~/Notes"));

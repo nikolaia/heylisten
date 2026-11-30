@@ -167,6 +167,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_meeting_json_without_teams_fields_loads() {
+        // Pre-Teams meeting.json must keep working (toggle-off / upgrade path).
+        let text = r#"{
+            "id": "old",
+            "title": "Møte",
+            "start": "2026-10-01T09:00:00+02:00",
+            "end": "2026-10-01T09:30:00+02:00",
+            "live_complete": true
+        }"#;
+        let m: Meeting = serde_json::from_str(text).unwrap();
+        assert_eq!(m.source_app, None);
+        assert!(m.capture.is_none());
+    }
+
+    #[test]
     fn prunes_only_audio_older_than_the_cutoff() {
         let dir = std::env::temp_dir().join(format!("heylisten-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

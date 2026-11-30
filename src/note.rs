@@ -206,6 +206,11 @@ mod tests {
         assert!(note.contains("duration_min: 47\n"));
         assert!(note.contains("speakers: [Meg, Taler 1]\n"));
         assert!(note.contains("summary_model: borealis-12b\n"));
+        // Teams mode off: no Teams frontmatter or tag leakage on ordinary notes.
+        assert!(!note.contains("source_app:"));
+        assert!(!note.contains("\ncapture:"));
+        assert!(note.contains("tags: [møte]\n"));
+        assert!(!note.contains("teams"));
         assert!(note.contains("---\n\n## Sammendrag\nKort.\n\n## Transkripsjon\n"));
         assert!(note.contains("**Meg** [00:00:04]\nHei.\n"));
         assert!(note.contains("**Taler 1** [01:02:05]\nHallo.\n"));
