@@ -151,14 +151,19 @@ impl Recorder {
                 self.system = Some(system);
                 self.teams_mode = on;
                 self.ever_teams |= on;
-                self.gate.lock().unwrap().set_active(on);
+                // Hold/silence only once unmute-join parity is trusted; until then passthrough.
+                self.gate.lock().unwrap().set_active(on && teams::TRUST_MUTE_PARITY);
                 let capture_scope = if on { CaptureScope::App } else { CaptureScope::System };
                 teams::append_event(
                     &self.meeting_dir.join("teams.jsonl"),
                     &TeamsEvent::Mode { teams: on, scope: capture_scope },
                 );
                 if on {
-                    log("teams mode: system audio scoped to Teams; mic gate on");
+                    if teams::TRUST_MUTE_PARITY {
+                        log("teams mode: system audio scoped to Teams; mic gate on");
+                    } else {
+                        log("teams mode: system audio scoped to Teams; mic gate off (mute parity untrusted)");
+                    }
                 } else {
                     log("teams mode: off; system audio is everything again");
                 }

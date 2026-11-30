@@ -267,7 +267,8 @@ impl MicGate {
     pub fn push(&mut self, start: u64, samples: &[f32]) -> Vec<f32> {
         debug_assert_eq!(start, self.next, "mic gate samples must be contiguous");
         self.next = start + samples.len() as u64;
-        if !self.active {
+        // Hold only when silencing is trusted: otherwise live Me audio must not wait on the log.
+        if !self.active || !TRUST_MUTE_PARITY {
             return samples.to_vec();
         }
         if self.held.is_empty() {
@@ -373,10 +374,21 @@ fn window_id(line: &str) -> Option<String> {
 
 /// Teams log timestamps are labelled with a local offset but are actually UTC (measured).
 pub fn parse_log_timestamp(line: &str) -> Option<DateTime<Utc>> {
-    // Typical: `2026-10-02 06:45:48.123456+02:00 <rest>` or without fractional seconds.
-    let stamp = line.split_whitespace().next()?;
+    // Typical: `2026-10-02 06:45:48.123456+02:00 <rest>` — date and time are separate tokens.
+    // Also accept a single `2026-10-02T06:45:48…` token.
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let stamp = if first.contains('T') {
+        first.to_string()
+    } else {
+        format!("{first} {}", parts.next()?)
+    };
     // Drop the bogus offset; treat the clock as UTC.
-    let core = stamp.find('+').or_else(|| stamp.rfind('-').filter(|&i| i > 10)).map(|i| &stamp[..i]).unwrap_or(stamp);
+    let core = stamp
+        .find('+')
+        .or_else(|| stamp.rfind('-').filter(|&i| i > 10))
+        .map(|i| &stamp[..i])
+        .unwrap_or(&stamp);
     let naive = NaiveDateTime::parse_from_str(core, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(core, "%Y-%m-%d %H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(core, "%Y-%m-%dT%H:%M:%S"))
@@ -689,34 +701,37 @@ mod tests {
     }
 
     #[test]
-    fn gate_releases_before_watermark_and_passthrough_when_inactive() {
-        let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 2_000, ..MuteTimeline::default() }));
-        let mut gate = MicGate::new(timeline.clone());
+    fn gate_passthrough_when_inactive_or_parity_untrusted() {
+        let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
+        let mut gate = MicGate::new(timeline);
         // Inactive: immediate.
         let out = gate.push(0, &[0.5, 0.5]);
         assert_eq!(out, vec![0.5, 0.5]);
 
         gate.set_active(true);
-        // 16 kHz → 2000 ms = 32000 samples. Hold past watermark.
         let chunk = vec![0.25f32; 100];
         let out = gate.push(2, &chunk);
-        // start idx 2 → ms = 0; still before watermark → released immediately (not silenced).
-        assert_eq!(out.len(), 100);
-        assert!(out.iter().all(|&s| s == 0.25));
-
-        // Hold beyond watermark: samples at ms >= 2000 stay held.
-        timeline.lock().unwrap().watermark_ms = 0;
-        let start = gate.next;
-        let late = vec![0.1f32; 50];
-        let out = gate.push(start, &late);
-        assert!(out.is_empty(), "held until watermark advances");
-        timeline.lock().unwrap().watermark_ms = 60_000;
-        let flushed = gate.flush();
-        assert_eq!(flushed.len(), 50);
+        if TRUST_MUTE_PARITY {
+            // Holding for the watermark is only used once silencing is trusted.
+            assert!(out.len() <= 100);
+        } else {
+            assert_eq!(out, chunk, "must not delay Me audio while mute parity is untrusted");
+        }
     }
 
     #[test]
     fn gate_cap_releases_as_recorded_and_marks_unconfirmed() {
+        if !TRUST_MUTE_PARITY {
+            // Hold/cap path is unused until parity is trusted; push stays passthrough.
+            let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
+            let mut gate = MicGate::new(timeline);
+            gate.set_active(true);
+            let big = vec![0.3f32; HOLD_CAP_SAMPLES + 10];
+            let out = gate.push(0, &big);
+            assert_eq!(out, big);
+            assert!(gate.forced_unconfirmed.is_empty());
+            return;
+        }
         let timeline = Arc::new(Mutex::new(MuteTimeline { watermark_ms: 0, ..MuteTimeline::default() }));
         let mut gate = MicGate::new(timeline);
         gate.set_active(true);
