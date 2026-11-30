@@ -193,8 +193,8 @@ pub fn process_io_running(bundle_id: &str) -> Result<bool> {
         if !bundle.eq_ignore_ascii_case(bundle_id) {
             continue;
         }
-        let input: u32 = get(object_id, kAudioProcessPropertyIsRunningInput, None).unwrap_or(0);
-        let output: u32 = get(object_id, kAudioProcessPropertyIsRunningOutput, None).unwrap_or(0);
+        let input: u32 = unsafe { get(object_id, kAudioProcessPropertyIsRunningInput, None) }.unwrap_or(0);
+        let output: u32 = unsafe { get(object_id, kAudioProcessPropertyIsRunningOutput, None) }.unwrap_or(0);
         if input != 0 && output != 0 {
             return Ok(true);
         }
@@ -236,7 +236,7 @@ fn process_object_list() -> Result<Vec<AudioObjectID>> {
 }
 
 fn process_bundle_id(object_id: AudioObjectID) -> Option<String> {
-    let pointer: *const CFString = get(object_id, kAudioProcessPropertyBundleID, None).ok()?;
+    let pointer: *const CFString = unsafe { get(object_id, kAudioProcessPropertyBundleID, None) }.ok()?;
     let ptr = NonNull::new(pointer as *mut CFString)?;
     let name = unsafe { CFRetained::from_raw(ptr) }.to_string();
     if name.is_empty() { None } else { Some(name) }
