@@ -40,6 +40,56 @@ impl InstallMethod {
     }
 }
 
+/// Which Homebrew cask owns this install (`nikolaia/tap/heylisten` or `…/heylisten@nightly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrewCask {
+    Stable,
+    Nightly,
+}
+
+impl BrewCask {
+    pub fn token(self) -> &'static str {
+        match self {
+            BrewCask::Stable => "heylisten",
+            BrewCask::Nightly => "heylisten@nightly",
+        }
+    }
+
+    pub fn channel(self) -> Channel {
+        match self {
+            BrewCask::Stable => Channel::Stable,
+            BrewCask::Nightly => Channel::Nightly,
+        }
+    }
+
+    /// Shell command to upgrade this cask in place (Nightly needs `--greedy` because version stays `nightly`).
+    pub fn upgrade_command(self) -> &'static str {
+        match self {
+            BrewCask::Stable => "brew upgrade --cask heylisten",
+            BrewCask::Nightly => "brew upgrade --cask --greedy heylisten@nightly",
+        }
+    }
+
+    pub fn upgrade_args(self) -> &'static [&'static str] {
+        match self {
+            BrewCask::Stable => &["upgrade", "--cask", "heylisten"],
+            BrewCask::Nightly => &["upgrade", "--cask", "--greedy", "heylisten@nightly"],
+        }
+    }
+
+    /// Switch from the other cask to this one (they `conflicts_with` each other).
+    pub fn switch_from_command(self) -> String {
+        match self {
+            BrewCask::Stable => {
+                "brew uninstall --cask heylisten@nightly && brew install --cask nikolaia/tap/heylisten".into()
+            }
+            BrewCask::Nightly => {
+                "brew uninstall --cask heylisten && brew install --cask nikolaia/tap/heylisten@nightly".into()
+            }
+        }
+    }
+}
+
 /// Which GitHub release stream to follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -179,17 +229,31 @@ pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
 
 /// How this binary was installed. Path heuristics first; `brew` only to confirm a cask.
 pub fn detect_install_method() -> InstallMethod {
+    if detect_brew_cask().is_some() {
+        return InstallMethod::Homebrew;
+    }
     detect_install_method_for(
         std::env::current_exe().ok().as_deref(),
-        brew_caskroom_heylisten().as_deref(),
-        brew_lists_heylisten,
+        None,
+        false,
+    )
+}
+
+/// Which cask is installed, if this looks like a Homebrew install.
+pub fn detect_brew_cask() -> Option<BrewCask> {
+    detect_brew_cask_for(
+        std::env::current_exe().ok().as_deref(),
+        brew_caskroom(BrewCask::Nightly).as_deref(),
+        brew_caskroom(BrewCask::Stable).as_deref(),
+        brew_lists(BrewCask::Nightly),
+        brew_lists(BrewCask::Stable),
     )
 }
 
 fn detect_install_method_for(
     exe: Option<&Path>,
     caskroom: Option<&Path>,
-    brew_lists: impl FnOnce() -> bool,
+    brew_lists: bool,
 ) -> InstallMethod {
     let Some(exe) = exe else {
         return InstallMethod::Direct;
@@ -198,28 +262,73 @@ fn detect_install_method_for(
     if path.contains("/target/") && (path.contains("/debug/") || path.contains("/release/")) {
         return InstallMethod::Dev;
     }
-    if path.contains("/Caskroom/heylisten/") {
+    if caskroom_token_in_path(&path).is_some() {
         return InstallMethod::Homebrew;
     }
     if let Some(app) = app_bundle(exe) {
         let app_s = app.to_string_lossy();
-        if app_s.contains("/Caskroom/heylisten/") {
+        if caskroom_token_in_path(&app_s).is_some() {
             return InstallMethod::Homebrew;
         }
         // Brew often places the runnable app in /Applications while keeping Caskroom metadata.
-        // `caskroom` is already `Some` only when that directory exists (see brew_caskroom_heylisten).
-        if caskroom.is_some() && brew_lists() {
+        // `caskroom` is already `Some` only when that directory exists (see brew_caskroom).
+        if caskroom.is_some() && brew_lists {
             return InstallMethod::Homebrew;
         }
-    } else if caskroom.is_some() && brew_lists() {
+    } else if caskroom.is_some() && brew_lists {
         return InstallMethod::Homebrew;
     }
     InstallMethod::Direct
 }
 
-fn brew_caskroom_heylisten() -> Option<PathBuf> {
+fn detect_brew_cask_for(
+    exe: Option<&Path>,
+    nightly_caskroom: Option<&Path>,
+    stable_caskroom: Option<&Path>,
+    brew_lists_nightly: bool,
+    brew_lists_stable: bool,
+) -> Option<BrewCask> {
+    if let Some(exe) = exe {
+        let path = exe.to_string_lossy();
+        if let Some(cask) = caskroom_token_in_path(&path) {
+            return Some(cask);
+        }
+        if let Some(app) = app_bundle(exe) {
+            if let Some(cask) = caskroom_token_in_path(&app.to_string_lossy()) {
+                return Some(cask);
+            }
+        }
+    }
+    // Prefer Nightly when both somehow exist (they conflict_with, so this is defensive).
+    if nightly_caskroom.is_some() && brew_lists_nightly {
+        return Some(BrewCask::Nightly);
+    }
+    if stable_caskroom.is_some() && brew_lists_stable {
+        return Some(BrewCask::Stable);
+    }
+    if brew_lists_nightly {
+        return Some(BrewCask::Nightly);
+    }
+    if brew_lists_stable {
+        return Some(BrewCask::Stable);
+    }
+    None
+}
+
+/// `/Caskroom/heylisten@nightly/` or `/Caskroom/heylisten/<ver>/` (not a prefix of the other).
+fn caskroom_token_in_path(path: &str) -> Option<BrewCask> {
+    if path.contains("/Caskroom/heylisten@nightly/") {
+        return Some(BrewCask::Nightly);
+    }
+    if path.contains("/Caskroom/heylisten/") {
+        return Some(BrewCask::Stable);
+    }
+    None
+}
+
+fn brew_caskroom(cask: BrewCask) -> Option<PathBuf> {
     let prefix = brew_prefix()?;
-    let dir = prefix.join("Caskroom").join("heylisten");
+    let dir = prefix.join("Caskroom").join(cask.token());
     dir.is_dir().then_some(dir)
 }
 
@@ -239,9 +348,9 @@ fn brew_prefix() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-fn brew_lists_heylisten() -> bool {
+fn brew_lists(cask: BrewCask) -> bool {
     Command::new("brew")
-        .args(["list", "--cask", "heylisten"])
+        .args(["list", "--cask", cask.token()])
         .output()
         .is_ok_and(|o| o.status.success())
 }
@@ -463,12 +572,12 @@ fn api_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
     serde_json::from_str(&body).with_context(|| format!("unexpected JSON from {url}"))
 }
 
-pub const BREW_UPGRADE: &str = "brew upgrade --cask heylisten";
-
 /// Downloads, verifies and replaces the app, then returns the path to open.
-/// Caller must ensure nothing is recording. Used for Direct installs and for Nightly on a
-/// Homebrew cask (the cask only ships Stable).
+/// Caller must ensure nothing is recording. Homebrew installs never use this — they upgrade via brew.
 pub fn apply_direct(offer: &Available, app: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
+    if detect_install_method() == InstallMethod::Homebrew {
+        bail!("this copy was installed with Homebrew; use brew upgrade, not a zip replace");
+    }
     let dir = config::data_dir().join("updates");
     fs::create_dir_all(&dir)?;
     let zip_path = dir.join(ZIP);
@@ -666,16 +775,29 @@ aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  heyListen-maco
     #[test]
     fn detect_caskroom_path_as_homebrew() {
         let exe = Path::new("/opt/homebrew/Caskroom/heylisten/0.1.4/heyListen.app/Contents/MacOS/heylisten-tray");
+        assert_eq!(detect_install_method_for(Some(exe), None, false), InstallMethod::Homebrew);
         assert_eq!(
-            detect_install_method_for(Some(exe), None, || false),
-            InstallMethod::Homebrew
+            detect_brew_cask_for(Some(exe), None, None, false, false),
+            Some(BrewCask::Stable)
+        );
+    }
+
+    #[test]
+    fn detect_nightly_caskroom_path() {
+        let exe = Path::new(
+            "/opt/homebrew/Caskroom/heylisten@nightly/nightly/heyListen.app/Contents/MacOS/heylisten-tray",
+        );
+        assert_eq!(detect_install_method_for(Some(exe), None, false), InstallMethod::Homebrew);
+        assert_eq!(
+            detect_brew_cask_for(Some(exe), None, None, false, false),
+            Some(BrewCask::Nightly)
         );
     }
 
     #[test]
     fn detect_target_path_as_dev() {
         let exe = Path::new("/Users/me/heylisten/target/release/heylisten-tray");
-        assert_eq!(detect_install_method_for(Some(exe), None, || false), InstallMethod::Dev);
+        assert_eq!(detect_install_method_for(Some(exe), None, false), InstallMethod::Dev);
     }
 
     #[test]
@@ -683,15 +805,20 @@ aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899  heyListen-maco
         let exe = Path::new("/Applications/heyListen.app/Contents/MacOS/heylisten-tray");
         let caskroom = Path::new("/opt/homebrew/Caskroom/heylisten");
         assert_eq!(
-            detect_install_method_for(Some(exe), Some(caskroom), || true),
+            detect_install_method_for(Some(exe), Some(caskroom), true),
             InstallMethod::Homebrew
+        );
+        assert_eq!(
+            detect_brew_cask_for(Some(exe), None, Some(caskroom), false, true),
+            Some(BrewCask::Stable)
         );
     }
 
     #[test]
     fn detect_applications_without_brew_as_direct() {
         let exe = Path::new("/Applications/heyListen.app/Contents/MacOS/heylisten-tray");
-        assert_eq!(detect_install_method_for(Some(exe), None, || false), InstallMethod::Direct);
+        assert_eq!(detect_install_method_for(Some(exe), None, false), InstallMethod::Direct);
+        assert_eq!(detect_brew_cask_for(Some(exe), None, None, false, false), None);
     }
 
     #[test]

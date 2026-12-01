@@ -22,7 +22,7 @@ use heylisten::pipeline::{self, Event as PipelineEvent, Mode};
 use heylisten::summarize::Progress as SummaryProgress;
 use heylisten::recorder::{self, Status};
 use heylisten::setup::{self, Needs, Progress};
-use heylisten::update::{self, Available, Channel, InstallMethod};
+use heylisten::update::{self, Available, BrewCask, Channel, InstallMethod};
 
 const RECENT: usize = 10;
 
@@ -313,6 +313,7 @@ fn run() -> Result<()> {
                             t.items.channel_stable.set_checked(channel == Channel::Stable);
                             t.items.channel_nightly.set_checked(channel == Channel::Nightly);
                             t.update = update::cached_available(&config);
+                            explain_brew_channel_switch(channel);
                             spawn_update_checker(proxy.clone(), true);
                         }
                         Err(e) => {
@@ -733,6 +734,10 @@ fn about(cli: &Path, config: &Config) {
         .and_then(|v| v.trim().strip_prefix("heylisten ").map(str::to_string))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let info = update::about_info(config);
+    let via = match (info.method, update::detect_brew_cask()) {
+        (InstallMethod::Homebrew, Some(cask)) => format!("Homebrew ({})", cask.token()),
+        (method, _) => method.label().to_string(),
+    };
     let (github, notes) = ("Open on GitHub", "What's new");
     let notes_url = match info.channel {
         Channel::Nightly => format!("{GITHUB}/releases/tag/nightly"),
@@ -744,7 +749,7 @@ fn about(cli: &Path, config: &Config) {
             "heyListen {version} ({})\nChannel: {} · Installed via {}\n\nMeeting notes for Norwegian meetings, made on your Mac: recording, transcription and summaries all stay on it.\n\nNotes go to {}\n\n{GITHUB}\nMIT license",
             info.commit_short,
             info.channel.label(),
-            info.method.label(),
+            via,
             home_as_tilde(&config.notes_dir)
         ))
         .set_buttons(MessageButtons::YesNoCancelCustom(github.into(), notes.into(), "Close".into()))
@@ -754,6 +759,30 @@ fn about(cli: &Path, config: &Config) {
     } else if answer == MessageDialogResult::Custom(notes.into()) {
         open(Path::new(&notes_url));
     }
+}
+
+/// When a Homebrew install changes update channel, show the brew command to switch casks
+/// (the two casks conflict; we never zip-replace a brew install).
+fn explain_brew_channel_switch(wanted: Channel) {
+    use rfd::{MessageButtons, MessageDialog};
+    let Some(installed) = update::detect_brew_cask() else { return };
+    if installed.channel() == wanted {
+        return;
+    }
+    let target = match wanted {
+        Channel::Stable => BrewCask::Stable,
+        Channel::Nightly => BrewCask::Nightly,
+    };
+    MessageDialog::new()
+        .set_title("Switch Homebrew cask")
+        .set_description(format!(
+            "Update checks will follow {}, but this copy is still the {} cask. heyListen never replaces a Homebrew install itself — run:\n\n{}\n\nThen reopen heyListen.",
+            wanted.label(),
+            installed.token(),
+            target.switch_from_command()
+        ))
+        .set_buttons(MessageButtons::Ok)
+        .show();
 }
 
 /// Dialog for an available update: what's new, then Update now / Later / Skip.
@@ -770,14 +799,32 @@ fn offer_update(t: &mut Tray, config: &mut Config, proxy: &tao::event_loop::Even
     }
     let notes = update::truncate_notes(&offer.notes, 900);
     let method = update::detect_install_method();
-    let how = match (method, offer.channel) {
-        (InstallMethod::Homebrew, Channel::Stable) => format!("Installed with Homebrew. Update now runs `{}`.", update::BREW_UPGRADE),
-        (InstallMethod::Homebrew, Channel::Nightly) => {
-            "Homebrew only ships Stable. Update now downloads the Nightly zip and replaces this app (or switch the channel back to Stable)."
-                .into()
+    let brew = update::detect_brew_cask();
+    let how = match (method, brew, offer.channel) {
+        (InstallMethod::Homebrew, Some(cask), channel) if cask.channel() == channel => {
+            format!("Installed with Homebrew ({}). Update now runs `{}`.", cask.token(), cask.upgrade_command())
         }
-        (InstallMethod::Dev, _) => "This is a development build. Update now replaces the .app if you're running one; otherwise open the release page.".into(),
-        (InstallMethod::Direct, _) => "Update now downloads the zip, checks its SHA-256, replaces heyListen.app and relaunches.".into(),
+        (InstallMethod::Homebrew, Some(cask), channel) => {
+            let target = match channel {
+                Channel::Stable => BrewCask::Stable,
+                Channel::Nightly => BrewCask::Nightly,
+            };
+            format!(
+                "This copy is the {} cask, but the update channel is {}. Switch casks with:\n\n{}\n\nUpdate now will show that command instead of replacing the app.",
+                cask.token(),
+                channel.label(),
+                target.switch_from_command()
+            )
+        }
+        (InstallMethod::Homebrew, None, _) => {
+            "Installed with Homebrew. Update now runs brew upgrade for the matching cask.".into()
+        }
+        (InstallMethod::Dev, _, _) => {
+            "This is a development build. Update now replaces the .app if you're running one; otherwise open the release page.".into()
+        }
+        (InstallMethod::Direct, _, _) => {
+            "Update now downloads the zip, checks its SHA-256, replaces heyListen.app and relaunches.".into()
+        }
     };
     let update_now = "Update now";
     let later = "Later";
@@ -794,15 +841,15 @@ fn offer_update(t: &mut Tray, config: &mut Config, proxy: &tao::event_loop::Even
             t.update = None;
         }
     } else if answer == MessageDialogResult::Custom(update_now.into()) {
-        start_update(t, config, offer, method, proxy.clone());
+        start_update(t, offer, method, brew, proxy.clone());
     }
 }
 
 fn start_update(
     t: &mut Tray,
-    _config: &Config,
     offer: Available,
     method: InstallMethod,
+    brew: Option<BrewCask>,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) {
     use rfd::{MessageButtons, MessageDialog};
@@ -817,68 +864,89 @@ fn start_update(
         return;
     }
 
-    match method {
-        InstallMethod::Homebrew if offer.channel == Channel::Stable => {
-            t.state = State::Busy(Job::Update, "Running brew upgrade…".into());
-            t.error = None;
-            thread::spawn(move || {
-                let result = Command::new("brew")
-                    .args(["upgrade", "--cask", "heylisten"])
-                    .output()
-                    .map_err(|e| format!("couldn't run brew: {e}"))
-                    .and_then(|o| {
-                        if o.status.success() {
-                            Ok(())
-                        } else {
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            Err(format!("brew upgrade failed: {}", err.trim()))
-                        }
-                    });
-                match result {
-                    Ok(()) => {
-                        let app = update::app_bundle(&std::env::current_exe().unwrap_or_default())
-                            .unwrap_or_else(|| PathBuf::from("/Applications/heyListen.app"));
-                        let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
-                        let _ = proxy.send_event(UserEvent::Relaunch(app));
-                    }
-                    Err(e) => {
-                        let _ = proxy.send_event(UserEvent::Done(Err(e)));
-                    }
-                }
-            });
-        }
-        InstallMethod::Homebrew | InstallMethod::Direct | InstallMethod::Dev => {
-            if method == InstallMethod::Homebrew && offer.channel == Channel::Nightly {
-                // Fall through to direct zip replace: brew has no nightly cask.
-            }
-            let Some(app) = update::app_bundle(&std::env::current_exe().unwrap_or_default()) else {
-                open(Path::new(&offer.html_url));
-                return;
+    if method == InstallMethod::Homebrew {
+        let Some(cask) = brew else {
+            MessageDialog::new()
+                .set_title("Homebrew update")
+                .set_description("Couldn't tell which cask is installed. Try `brew upgrade --cask heylisten` or `brew upgrade --cask --greedy heylisten@nightly` in Terminal.")
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            return;
+        };
+        if cask.channel() != offer.channel {
+            let target = match offer.channel {
+                Channel::Stable => BrewCask::Stable,
+                Channel::Nightly => BrewCask::Nightly,
             };
-            t.state = State::Busy(Job::Update, "Downloading update…".into());
-            t.error = None;
-            thread::spawn(move || {
-                let progress = proxy.clone();
-                let result = update::apply_direct(&offer, &app, |done, total| {
-                    if total > 0 {
-                        let _ = progress.send_event(UserEvent::Busy(format!(
-                            "Downloading update… {}%",
-                            done * 100 / total
-                        )));
+            MessageDialog::new()
+                .set_title("Switch Homebrew cask")
+                .set_description(format!(
+                    "This install is {}. To follow {}, run:\n\n{}\n\nheyListen never zip-replaces a Homebrew install.",
+                    cask.token(),
+                    offer.channel.label(),
+                    target.switch_from_command()
+                ))
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            return;
+        }
+        t.state = State::Busy(Job::Update, "Running brew upgrade…".into());
+        t.error = None;
+        let args = cask.upgrade_args();
+        thread::spawn(move || {
+            let result = Command::new("brew")
+                .args(args.iter().copied())
+                .output()
+                .map_err(|e| format!("couldn't run brew: {e}"))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(())
+                    } else {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        Err(format!("brew upgrade failed: {}", err.trim()))
                     }
                 });
-                match result {
-                    Ok(app) => {
-                        let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
-                        let _ = proxy.send_event(UserEvent::Relaunch(app));
-                    }
-                    Err(e) => {
-                        let _ = proxy.send_event(UserEvent::Done(Err(format!("Update failed: {e:#}"))));
-                    }
+            match result {
+                Ok(()) => {
+                    let app = update::app_bundle(&std::env::current_exe().unwrap_or_default())
+                        .unwrap_or_else(|| PathBuf::from("/Applications/heyListen.app"));
+                    let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
+                    let _ = proxy.send_event(UserEvent::Relaunch(app));
                 }
-            });
-        }
+                Err(e) => {
+                    let _ = proxy.send_event(UserEvent::Done(Err(e)));
+                }
+            }
+        });
+        return;
     }
+
+    let Some(app) = update::app_bundle(&std::env::current_exe().unwrap_or_default()) else {
+        open(Path::new(&offer.html_url));
+        return;
+    };
+    t.state = State::Busy(Job::Update, "Downloading update…".into());
+    t.error = None;
+    thread::spawn(move || {
+        let progress = proxy.clone();
+        let result = update::apply_direct(&offer, &app, |done, total| {
+            if total > 0 {
+                let _ = progress.send_event(UserEvent::Busy(format!(
+                    "Downloading update… {}%",
+                    done * 100 / total
+                )));
+            }
+        });
+        match result {
+            Ok(app) => {
+                let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
+                let _ = proxy.send_event(UserEvent::Relaunch(app));
+            }
+            Err(e) => {
+                let _ = proxy.send_event(UserEvent::Done(Err(format!("Update failed: {e:#}"))));
+            }
+        }
+    });
 }
 
 /// "~/Desktop/meetings" rather than the full path.

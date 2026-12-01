@@ -66,9 +66,13 @@ Hei og velkommen, skal vi starte med budsjettet?
 
 1. **Install it** with [Homebrew](https://brew.sh), which also gives you updates and the `heylisten` command:
    ```bash
-   brew install --cask nikolaia/tap/heylisten     # update later: brew upgrade --cask heylisten
+   brew install --cask nikolaia/tap/heylisten              # Stable (v* releases)
+   brew upgrade --cask heylisten                          # later Stable updates
+
+   brew install --cask nikolaia/tap/heylisten@nightly     # Nightly (rolling prerelease)
+   brew upgrade --cask --greedy heylisten@nightly         # Nightly: version stays "nightly", so --greedy (or reinstall)
    ```
-   Or **[download heyListen](https://github.com/nikolaia/heylisten/releases/latest/download/heyListen-macos-arm64.zip)**, unzip it, and move **heyListen.app** to *Applications*.
+   The Stable and Nightly casks conflict — uninstall one before installing the other. Or **[download heyListen](https://github.com/nikolaia/heylisten/releases/latest/download/heyListen-macos-arm64.zip)** (or the [Nightly zip](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip)), unzip it, and move **heyListen.app** to *Applications*.
 2. **Open it from Applications.** The app isn't notarized by Apple yet, so macOS blocks it the first time. Go to System Settings → Privacy & Security, scroll down and click **Open Anyway**. Do this once for each new version, before using the `heylisten` command: until then macOS blocks that too.
 3. Click the **ring ◯ in your menu bar** and choose **Download models (8.4 GB)…**. This fetches the Norwegian speech model (1.1 GB), the summary engine (12 MB) and the Norwegian summary model (7.3 GB). Progress is shown in the menu. If Ollama already has Borealis, heyListen uses that copy and skips the 7.3 GB.
 4. Choose **Start recording**. On the first recording, macOS asks for permission to use the **microphone** and to **record system audio**. Allow both.
@@ -164,7 +168,7 @@ Meetings (audio while recording, transcripts, metadata) are kept in `~/Library/A
 
 **Your meeting data stays on your Mac.** Audio, transcripts and summaries are written only to your disk. The built-in summary engine listens only on `127.0.0.1`, and only for the length of a summary. It also requires a random key that's new each time, so other programs can't use it meanwhile. With the Ollama engine, transcripts go to `ollama_url`, which is `localhost` unless you change it. If you point it anywhere else, heyListen warns you in red every time.
 
-**Downloads only happen when you ask**, by clicking *Download models* or running `heylisten setup`, and each one is verified:
+**Downloads only happen when you ask** (models via *Download models* / `heylisten setup`, and optional app updates from GitHub Releases for Direct installs or update *checks*), and each model/app zip is verified. Meeting data never leaves the machine. Models:
 
 | What | From | Verified by |
 |---|---|---|
@@ -176,7 +180,7 @@ Meetings (audio while recording, transcripts, metadata) are kept in `~/Library/A
 
 Downloads use HTTPS only, redirects included. A file that doesn't match its checksum is deleted, never used, so someone intercepting the connection (or a compromised mirror) can only make the download fail. Interrupted downloads resume, and the checksum covers the whole file, resumed part included. See [ADR 0004](docs/adr/0004-models-downloaded-on-request.md) and [ADR 0005](docs/adr/0005-built-in-summary-engine.md).
 
-**Releases.** The app is built by [GitHub Actions](.github/workflows/release.yml) straight from this repository. Every action is pinned to a commit SHA, dependencies are locked (`Cargo.lock`) and checked with `cargo audit`, and each release includes its SHA-256 and a signed build-provenance attestation. A rolling **[Nightly](https://github.com/nikolaia/heylisten/releases/tag/nightly)** prerelease ([workflow](.github/workflows/nightly.yml)) rebuilds when `main` moves; the zip filename stays `heyListen-macos-arm64.zip`, so the [nightly download link](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip) is stable. To check a download:
+**Releases.** The app is built by [GitHub Actions](.github/workflows/release.yml) straight from this repository. Every action is pinned to a commit SHA, dependencies are locked (`Cargo.lock`) and checked with `cargo audit`, and each release includes its SHA-256 and a signed build-provenance attestation. A rolling **[Nightly](https://github.com/nikolaia/heylisten/releases/tag/nightly)** prerelease ([workflow](.github/workflows/nightly.yml)) rebuilds when `main` moves; the zip filename stays `heyListen-macos-arm64.zip`, so the [nightly download link](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip) is stable. Homebrew ships Stable as `nikolaia/tap/heylisten` and Nightly as `nikolaia/tap/heylisten@nightly` ([tap](https://github.com/nikolaia/homebrew-tap)). To check a download:
 
 ```bash
 shasum -a 256 -c SHA256SUMS                                    # matches the release's checksum
