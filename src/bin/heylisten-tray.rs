@@ -868,7 +868,7 @@ fn start_update(
         let Some(cask) = brew else {
             MessageDialog::new()
                 .set_title("Homebrew update")
-                .set_description("Couldn't tell which cask is installed. Try `brew upgrade --cask heylisten` or `brew upgrade --cask --greedy heylisten@nightly` in Terminal.")
+                .set_description("Couldn't tell which cask is installed. Try `brew upgrade --cask heylisten` or `brew upgrade --cask heylisten@nightly` in Terminal.")
                 .set_buttons(MessageButtons::Ok)
                 .show();
             return;

@@ -1,0 +1,88 @@
+# Points the Stable and Nightly casks at the newest heyListen builds. Runs every hour, or by hand.
+#
+# Stable: latest non-prerelease `v*` release.
+# Nightly: the rolling `nightly` prerelease; cask version becomes `nightly-<shortsha>` so
+# `brew upgrade` sees a version change (no --greedy).
+#
+# It only moves to a zip that matches SHA256SUMS and carries a build attestation from
+# heyListen's own workflow, so the tap can't point at a zip built anywhere else.
+# No credentials from the heyListen repo are needed: this repo updates itself.
+#
+# Every action is pinned to a full commit SHA, so a moved tag can't change what runs here.
+name: Update cask
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Update Stable cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo nikolaia/heylisten --json tagName -q .tagName)
+          version=${tag#v}
+          current=$(sed -n 's/^  version "\(.*\)"/\1/p' Casks/heylisten.rb)
+          if [ "$version" = "$current" ]; then
+            echo "Stable up to date: $version"
+            exit 0
+          fi
+          gh release download "$tag" --repo nikolaia/heylisten --pattern heyListen-macos-arm64.zip --pattern SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh attestation verify heyListen-macos-arm64.zip --repo nikolaia/heylisten
+          sha=$(cut -d' ' -f1 SHA256SUMS)
+          sed -i "s/^  version \".*\"/  version \"$version\"/; s/^  sha256 \".*\"/  sha256 \"$sha\"/" Casks/heylisten.rb
+          rm heyListen-macos-arm64.zip SHA256SUMS
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "heylisten $version"
+          echo "Stable updated to $version"
+
+      - name: Update Nightly cask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Peeled commit for the movable nightly tag (prefer ^{} for annotated tags).
+          if ! gh api repos/nikolaia/heylisten/git/ref/tags/nightly >/dev/null 2>&1; then
+            echo "No nightly tag yet; skipping Nightly cask."
+            exit 0
+          fi
+          full=$(gh api repos/nikolaia/heylisten/git/ref/tags/nightly --jq .object.sha)
+          kind=$(gh api repos/nikolaia/heylisten/git/ref/tags/nightly --jq .object.type)
+          if [ "$kind" = "tag" ]; then
+            full=$(gh api "repos/nikolaia/heylisten/git/tags/${full}" --jq .object.sha)
+          fi
+          short=${full:0:7}
+          version="nightly-${short}"
+          current=$(sed -n 's/^  version "\(.*\)"/\1/p' Casks/heylisten@nightly.rb)
+          if [ "$version" = "$current" ]; then
+            echo "Nightly up to date: $version"
+            exit 0
+          fi
+          gh release download nightly --repo nikolaia/heylisten --pattern heyListen-macos-arm64.zip --pattern SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh attestation verify heyListen-macos-arm64.zip --repo nikolaia/heylisten
+          sha=$(cut -d' ' -f1 SHA256SUMS)
+          sed -i "s/^  version \".*\"/  version \"$version\"/; s/^  sha256 \".*\"/  sha256 \"$sha\"/" Casks/heylisten@nightly.rb
+          rm heyListen-macos-arm64.zip SHA256SUMS
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "heylisten@nightly $version"
+          echo "Nightly updated to $version"
+
+      - name: Push cask updates
+        run: |
+          set -euo pipefail
+          git push
+          # No-op ("Everything up-to-date") when neither cask changed.

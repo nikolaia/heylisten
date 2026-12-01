@@ -1,8 +1,9 @@
 # Homebrew tap sources
 
-Copy these into [`nikolaia/homebrew-tap`](https://github.com/nikolaia/homebrew-tap) `Casks/` (and merge `TAP-README.md` into that repo's README).
+Copy these into [`nikolaia/homebrew-tap`](https://github.com/nikolaia/homebrew-tap) `Casks/` (and merge `TAP-README.md` / `update.yml` into that repo).
 
 - `heylisten.rb` — Stable; `conflicts_with` Nightly
-- `heylisten@nightly.rb` — Nightly rolling zip; version `nightly`; upgrade with `--greedy`
+- `heylisten@nightly.rb` — Nightly rolling zip; version `nightly-<shortsha>` (bumped by the tap's update workflow)
+- `update.yml` — Stable + Nightly jobs (checksum + attestation); no token from heyListen
 
-The Nightly workflow updates `heylisten@nightly`'s `sha256` when `HOMEBREW_TAP_TOKEN` is set on this repo.
+The heyListen Nightly workflow only publishes the prerelease (+ attestation). The tap polls and updates itself.

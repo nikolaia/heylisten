@@ -62,18 +62,18 @@ impl BrewCask {
         }
     }
 
-    /// Shell command to upgrade this cask in place (Nightly needs `--greedy` because version stays `nightly`).
+    /// Shell command to upgrade this cask in place (Nightly cask version is `nightly-<sha7>`, so plain upgrade works).
     pub fn upgrade_command(self) -> &'static str {
         match self {
             BrewCask::Stable => "brew upgrade --cask heylisten",
-            BrewCask::Nightly => "brew upgrade --cask --greedy heylisten@nightly",
+            BrewCask::Nightly => "brew upgrade --cask heylisten@nightly",
         }
     }
 
     pub fn upgrade_args(self) -> &'static [&'static str] {
         match self {
             BrewCask::Stable => &["upgrade", "--cask", "heylisten"],
-            BrewCask::Nightly => &["upgrade", "--cask", "--greedy", "heylisten@nightly"],
+            BrewCask::Nightly => &["upgrade", "--cask", "heylisten@nightly"],
         }
     }
 

@@ -69,8 +69,8 @@ Hei og velkommen, skal vi starte med budsjettet?
    brew install --cask nikolaia/tap/heylisten              # Stable (v* releases)
    brew upgrade --cask heylisten                          # later Stable updates
 
-   brew install --cask nikolaia/tap/heylisten@nightly     # Nightly (rolling prerelease)
-   brew upgrade --cask --greedy heylisten@nightly         # Nightly: version stays "nightly", so --greedy (or reinstall)
+   brew install --cask nikolaia/tap/heylisten@nightly     # Nightly (rolling prerelease; cask version nightly-<sha>)
+   brew upgrade --cask heylisten@nightly                  # later Nightly updates
    ```
    The Stable and Nightly casks conflict — uninstall one before installing the other. Or **[download heyListen](https://github.com/nikolaia/heylisten/releases/latest/download/heyListen-macos-arm64.zip)** (or the [Nightly zip](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip)), unzip it, and move **heyListen.app** to *Applications*.
 2. **Open it from Applications.** The app isn't notarized by Apple yet, so macOS blocks it the first time. Go to System Settings → Privacy & Security, scroll down and click **Open Anyway**. Do this once for each new version, before using the `heylisten` command: until then macOS blocks that too.
