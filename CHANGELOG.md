@@ -5,6 +5,7 @@ What changed in each release. Each release's GitHub page shows its section from 
 ## [Unreleased]
 
 ### Added
+- **In-app update checks** in the menu bar app: on launch and about every six hours (Settings → Updates). Follows Stable (`v*` releases) or Nightly (compared by git commit, since the rolling tag does not bump semver). Shows **Update available…** when idle, with What's new / Update now / Later / Skip—never a modal mid-recording. Homebrew runs `brew upgrade --cask heylisten` for Stable; Direct (and Nightly on a cask install) downloads the zip, verifies `SHA256SUMS`, replaces the app and relaunches. About shows version, commit, channel and install method. See ADR-0004.
 - **Rolling Nightly prerelease.** A scheduled GitHub Actions workflow (01:00 UTC / 02:00 Oslo) builds from `main` when it has moved since the last nightly, force-moves the `nightly` tag, and updates a prerelease so [the zip download link](https://github.com/nikolaia/heylisten/releases/download/nightly/heyListen-macos-arm64.zip) stays stable. Manual runs can force a rebuild. See [.github/workflows/nightly.yml](.github/workflows/nightly.yml).
 - **Teams mode (opt-in).** During a Teams call, system audio is scoped to Teams only; notes get `source_app: teams` and `capture` frontmatter. Off by default (`teams_mode = false`); enable with that config key or `HEYLISTEN_TEAMS=1`. Mute-log watching and a mic gate are wired, but silencing stays off until unmuted-join log parity is confirmed (`TRUST_MUTE_PARITY`). See `docs/adr/0006-teams-mode.md`.
 

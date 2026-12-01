@@ -21,4 +21,5 @@ pub mod summarize;
 pub mod teams;
 pub mod transcribe;
 pub mod transcript;
+pub mod update;
 pub mod vad;

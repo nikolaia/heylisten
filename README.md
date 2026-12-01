@@ -52,7 +52,7 @@ Hei og velkommen, skal vi starte med budsjettet?
 
 ## ✨ Features
 
-- 🔒 **Your meetings stay on your Mac.** Recording, transcription and summaries all run locally. The only downloads are the models, once, when you ask for them.
+- 🔒 **Your meetings stay on your Mac.** Recording, transcription and summaries all run locally. Downloads are the models (when you ask) and optional app updates from GitHub Releases—never meeting data.
 - 🎙️ **Mic and system audio** recorded as two separate tracks. System audio is captured directly by macOS, so there's no BlackHole or virtual driver.
 - ⚡ **Live transcript** with [NB-Whisper](https://huggingface.co/NbAiLab/nb-whisper-large), the National Library of Norway's Whisper. By the time you stop, the transcript is already done.
 - 🎚️ **Hears quiet voices, ignores noise.** A voice detector ([Silero VAD](https://github.com/snakers4/silero-vad)) decides what's speech by how it sounds, not how loud it is: a quiet mic still works, and music, typing and silence never reach the transcriber.
@@ -84,8 +84,8 @@ The menu only offers what you can do right now: **Start recording** when idle, *
 | | |
 |---|---|
 | **Recent notes** | Your last 10 notes; click to open |
-| **Settings** | The summary model (built-in Borealis, or any model in your Ollama), where notes go (default: Desktop), and whether recordings are kept for 7 days |
-| **About heyListen** | The version, with links to GitHub and its release notes |
+| **Settings** | The summary model (built-in Borealis, or any model in your Ollama), where notes go (default: Desktop), Updates (Stable/Nightly channel, auto-check, Check now), and whether recordings are kept for 7 days |
+| **About heyListen** | Version, commit, channel and install method, with links to GitHub and release notes |
 | **Report a problem…** | Drafts a GitHub issue with the logs, after asking |
 
 To have heyListen start with your Mac, add it under System Settings → General → Login Items.
@@ -125,6 +125,8 @@ ollama_model = "hf.co/NbAiLab/borealis-12b-gguf"    # used with summary_engine =
 ollama_url = "http://localhost:11434"               # keep it local
 keep_audio = false                                  # keep audio after the note (deleted after 7 days)
 debug = true                                        # keep audio 7 days + detailed recorder.log (default while tuning)
+update_channel = "stable"                           # or "nightly" (tray Settings → Updates)
+update_check = true                                 # background checks on launch and ~every 6 hours
 ```
 
 The summary prompt is `~/.config/heylisten/summary-prompt.md`. Edit it to change what the summary looks like.

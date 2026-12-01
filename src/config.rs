@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::update::Channel;
+
 const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
 const DEFAULT_PROMPT: &str = include_str!("summary-prompt.md");
 /// SHA-256 of earlier default prompts (newest first). A prompt file still equal to one was never edited, so it
@@ -36,6 +38,12 @@ pub struct Config {
     /// mute log. Off by default so releases keep today's capture behaviour. HEYLISTEN_TEAMS=1
     /// turns it on too.
     pub teams_mode: bool,
+    /// Which GitHub release stream the menu bar app follows for updates.
+    pub update_channel: Channel,
+    /// Background update checks on launch and about every six hours.
+    pub update_check: bool,
+    /// Skipped update id (`v0.1.5` or a nightly commit SHA); cleared when channel changes.
+    pub update_skip: Option<String>,
 }
 
 /// Kept audio is deleted after this many days, whatever the settings: it's only there to
@@ -53,6 +61,9 @@ impl Default for Config {
             keep_audio: false,
             debug: true,
             teams_mode: false,
+            update_channel: Channel::Stable,
+            update_check: true,
+            update_skip: None,
         }
     }
 }
@@ -126,6 +137,36 @@ impl Config {
         if let Some(model) = ollama_model {
             self.ollama_model = model.to_string();
         }
+        Ok(())
+    }
+
+    /// Saves the update channel and clears any skipped id (it belonged to the other channel).
+    pub fn set_update_channel(&mut self, channel: Channel) -> Result<()> {
+        edit(|doc| {
+            doc["update_channel"] = toml_edit::value(channel.as_str());
+            doc.remove("update_skip");
+        })?;
+        self.update_channel = channel;
+        self.update_skip = None;
+        Ok(())
+    }
+
+    /// Saves whether the menu bar app checks for updates in the background.
+    pub fn set_update_check(&mut self, on: bool) -> Result<()> {
+        edit(|doc| doc["update_check"] = toml_edit::value(on))?;
+        self.update_check = on;
+        Ok(())
+    }
+
+    /// Remembers a skipped update id (`v0.1.5` or a nightly commit), or clears it with `None`.
+    pub fn set_update_skip(&mut self, id: Option<&str>) -> Result<()> {
+        edit(|doc| match id {
+            Some(id) => doc["update_skip"] = toml_edit::value(id),
+            None => {
+                doc.remove("update_skip");
+            }
+        })?;
+        self.update_skip = id.map(str::to_string);
         Ok(())
     }
 
@@ -215,6 +256,9 @@ mod tests {
     fn default_config_parses() {
         let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert!(!c.teams_mode, "Teams mode must ship off by default");
+        assert_eq!(c.update_channel, Channel::Stable);
+        assert!(c.update_check);
+        assert!(c.update_skip.is_none());
     }
 
     #[test]
