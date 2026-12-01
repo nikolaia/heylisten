@@ -207,10 +207,11 @@ fn detect_install_method_for(
             return InstallMethod::Homebrew;
         }
         // Brew often places the runnable app in /Applications while keeping Caskroom metadata.
-        if caskroom.is_some_and(|p| p.is_dir()) && brew_lists() {
+        // `caskroom` is already `Some` only when that directory exists (see brew_caskroom_heylisten).
+        if caskroom.is_some() && brew_lists() {
             return InstallMethod::Homebrew;
         }
-    } else if caskroom.is_some_and(|p| p.is_dir()) && brew_lists() {
+    } else if caskroom.is_some() && brew_lists() {
         return InstallMethod::Homebrew;
     }
     InstallMethod::Direct
