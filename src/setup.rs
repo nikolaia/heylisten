@@ -1,6 +1,6 @@
 //! First-run setup: fetches the speech model, and the summary engine and model (or has Ollama
-//! pull it). This is the only time heyListen downloads anything, and only when asked
-//! (see docs/adr/0004 and 0005).
+//! pull it). Model downloads only happen when asked (see docs/adr/0004 and 0005). The tray may
+//! also download app updates from GitHub Releases (never meeting data).
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};

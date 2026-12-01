@@ -28,3 +28,9 @@ debug = true
 # Off by default (same capture as today). Set true, or HEYLISTEN_TEAMS=1, to try it.
 # HEYLISTEN_TEAMS=0 (or false/off/no) forces it off even if this file says true.
 teams_mode = false
+
+# Menu bar update checks (HTTPS to GitHub Releases only; meeting data never leaves).
+# Channel: "stable" (v* releases) or "nightly" (rolling prerelease; compared by git commit).
+update_channel = "stable"
+update_check = true
+# update_skip = "v0.1.5"   # or a nightly commit SHA, after Skip this version

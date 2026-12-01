@@ -22,6 +22,7 @@ use heylisten::pipeline::{self, Event as PipelineEvent, Mode};
 use heylisten::summarize::Progress as SummaryProgress;
 use heylisten::recorder::{self, Status};
 use heylisten::setup::{self, Needs, Progress};
+use heylisten::update::{self, Available, BrewCask, Channel, InstallMethod};
 
 const RECENT: usize = 10;
 
@@ -29,10 +30,14 @@ enum UserEvent {
     Menu(MenuEvent),
     /// From the background checker, every few seconds.
     Checked(Needs, Vec<PathBuf>),
+    /// From the update checker (launch, every ~6 h, or Check now).
+    Update(Result<Option<Available>, String>),
     Started(Result<Meeting, String>),
     /// A step of whatever long-running job is going on.
     Busy(String),
     Done(Result<Option<PathBuf>, String>),
+    /// Quit after a successful direct update so the new build can open.
+    Relaunch(PathBuf),
     /// The Stop button on the "still recording?" notification.
     StopFromNotification,
 }
@@ -54,6 +59,7 @@ enum State {
 enum Job {
     Setup,
     Note,
+    Update,
 }
 
 /// The menu's items. The menu shows only what can be done right now: it's rebuilt from these
@@ -70,10 +76,17 @@ struct Items {
     /// Stop with only the transcript: no speakers, names or summary.
     stop_quick: MenuItem,
     recent: Submenu,
-    /// Summary model, notes folder and debug mode, out of the way of everyday use.
+    /// Summary model, notes folder, updates and debug mode, out of the way of everyday use.
     settings: Submenu,
     summary: Submenu,
     notes_dir: MenuItem,
+    updates: Submenu,
+    channel_stable: CheckMenuItem,
+    channel_nightly: CheckMenuItem,
+    update_check: CheckMenuItem,
+    check_now: MenuItem,
+    /// Shown among actions when a newer build is waiting and heyListen is idle.
+    update_available: MenuItem,
     debug: CheckMenuItem,
     about: MenuItem,
     report: MenuItem,
@@ -99,6 +112,8 @@ struct Tray {
     proxy: EventLoopProxy<UserEvent>,
     needs: Option<Needs>,
     error: Option<String>,
+    /// Newer build from GitHub, if any and not skipped.
+    update: Option<Available>,
     recent: Vec<PathBuf>,
     recent_ids: HashMap<MenuId, PathBuf>,
     /// Summary model choices: None is the built-in engine, Some is an Ollama model.
@@ -106,6 +121,8 @@ struct Tray {
     /// What the Summary model submenu was last built from.
     summary_shown: Option<(SummaryEngine, String, Vec<String>)>,
     shown_icon: Look,
+    /// Idle icon with a centre mark when an update is waiting.
+    update_waiting: bool,
     /// The breathing animations, and which frame is showing.
     busy: Vec<Icon>,
     recording: Vec<Icon>,
@@ -166,6 +183,7 @@ fn run() -> Result<()> {
         let _ = menu_proxy.send_event(UserEvent::Menu(e));
     }));
     spawn_checker(proxy.clone());
+    spawn_update_checker(proxy.clone(), false);
     let notified = std::sync::Mutex::new(proxy.clone());
     notify::setup(Box::new(move || {
         let _ = notified.lock().unwrap().send_event(UserEvent::StopFromNotification);
@@ -183,12 +201,31 @@ fn run() -> Result<()> {
         settings: Submenu::new("Settings", true),
         summary: Submenu::new("Summary model", true),
         notes_dir: MenuItem::new("Change notes folder…", true, None),
+        updates: Submenu::new("Updates", true),
+        channel_stable: CheckMenuItem::new("Channel: Stable", true, config.update_channel == Channel::Stable, None),
+        channel_nightly: CheckMenuItem::new("Channel: Nightly", true, config.update_channel == Channel::Nightly, None),
+        update_check: CheckMenuItem::new("Check for updates automatically", true, config.update_check, None),
+        check_now: MenuItem::new("Check now", true, None),
+        update_available: MenuItem::new("Update available…", true, None),
         debug: CheckMenuItem::new("Keep recordings for 7 days (debug)", true, config.debug, None),
         about: MenuItem::new("About heyListen", true, None),
         report: MenuItem::new("Report a problem…", true, None),
         quit: MenuItem::new("Quit heyListen", true, None),
     };
-    items.settings.append_items(&[&items.summary, &items.notes_dir, &PredefinedMenuItem::separator(), &items.debug])?;
+    items.updates.append_items(&[
+        &items.channel_stable,
+        &items.channel_nightly,
+        &PredefinedMenuItem::separator(),
+        &items.update_check,
+        &items.check_now,
+    ])?;
+    items.settings.append_items(&[
+        &items.summary,
+        &items.notes_dir,
+        &items.updates,
+        &PredefinedMenuItem::separator(),
+        &items.debug,
+    ])?;
     // Filled in by the first refresh.
     let menu = Menu::new();
     menu.append(&items.headline)?;
@@ -209,6 +246,7 @@ fn run() -> Result<()> {
                     .with_icon_templated(idle_icon())
                     .build()
                     .expect("can't create the tray icon");
+                let cached = update::cached_available(&config);
                 tray = Some(Tray {
                     icon,
                     menu: menu.clone(),
@@ -222,11 +260,13 @@ fn run() -> Result<()> {
                     proxy: proxy.clone(),
                     needs: None,
                     error: None,
+                    update: cached,
                     recent: Vec::new(),
                     recent_ids: HashMap::new(),
                     summary_ids: HashMap::new(),
                     summary_shown: None,
                     shown_icon: Look::Idle,
+                    update_waiting: false,
                     busy: breathing(BUSY_BREATH, FRAME, ([255, 205, 60], 0.55), ([245, 135, 25], 1.0)),
                     recording: breathing(RECORDING_BREATH, SLOW_FRAME, ([230, 50, 50], 0.85), ([230, 50, 50], 1.0)),
                     frame: 0,
@@ -266,6 +306,30 @@ fn run() -> Result<()> {
                     if let Err(e) = config.set_debug(t.items.debug.is_checked()) {
                         t.error = Some(format!("Couldn't save debug mode: {e:#}"));
                     }
+                } else if id == t.items.channel_stable.id() || id == t.items.channel_nightly.id() {
+                    let channel = if id == t.items.channel_stable.id() { Channel::Stable } else { Channel::Nightly };
+                    match config.set_update_channel(channel) {
+                        Ok(()) => {
+                            t.items.channel_stable.set_checked(channel == Channel::Stable);
+                            t.items.channel_nightly.set_checked(channel == Channel::Nightly);
+                            t.update = update::cached_available(&config);
+                            explain_brew_channel_switch(channel);
+                            spawn_update_checker(proxy.clone(), true);
+                        }
+                        Err(e) => {
+                            t.items.channel_stable.set_checked(config.update_channel == Channel::Stable);
+                            t.items.channel_nightly.set_checked(config.update_channel == Channel::Nightly);
+                            t.error = Some(format!("Couldn't save the update channel: {e:#}"));
+                        }
+                    }
+                } else if id == t.items.update_check.id() {
+                    if let Err(e) = config.set_update_check(t.items.update_check.is_checked()) {
+                        t.error = Some(format!("Couldn't save update checks: {e:#}"));
+                    }
+                } else if id == t.items.check_now.id() {
+                    spawn_update_checker(proxy.clone(), true);
+                } else if id == t.items.update_available.id() {
+                    offer_update(t, &mut config, &proxy);
                 } else if id == t.items.about.id() {
                     about(&cli, &config);
                 } else if id == t.items.report.id() {
@@ -305,6 +369,18 @@ fn run() -> Result<()> {
                     t.needs = Some(needs);
                     t.set_recent(recent);
                 }
+            }
+            Event::UserEvent(UserEvent::Update(result)) => {
+                if let Some(t) = tray.as_mut() {
+                    match result {
+                        Ok(offer) => t.update = offer,
+                        Err(e) => log(&format!("update check failed: {e}")),
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Relaunch(app)) => {
+                let _ = Command::new("open").arg(&app).spawn();
+                *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Started(result)) => {
                 let Some(t) = tray.as_mut() else { return };
@@ -413,10 +489,16 @@ impl Tray {
                     Some("Summaries need Ollama running".to_string())
                 } else if n.engine || n.summary_model {
                     Some("Download the summary model for summaries".to_string())
+                } else if let Some(u) = &self.update {
+                    Some(format!("Update available: {}", u.title))
                 } else {
                     None
                 };
                 let mut actions = vec![&self.items.start];
+                if self.update.is_some() {
+                    set_text(&self.items.update_available, "Update available…");
+                    actions.push(&self.items.update_available);
+                }
                 if n.downloadable() {
                     set_text(&self.items.download, &format!("Download summary model ({:.1} GB)…", n.download_bytes() as f64 / 1e9));
                     actions.push(&self.items.download);
@@ -450,6 +532,7 @@ impl Tray {
             }
             State::Busy(Job::Setup, step) => ("Setting up".into(), Some(step.clone()), vec![]),
             State::Busy(Job::Note, step) => ("Making the note".into(), Some(step.clone()), vec![]),
+            State::Busy(Job::Update, step) => ("Updating".into(), Some(step.clone()), vec![]),
         };
         set_text(&self.items.headline, &headline);
         set_text(&self.items.detail, &detail.as_deref().map(one_line).unwrap_or_default());
@@ -461,12 +544,18 @@ impl Tray {
         self.set_summary_choices(config);
         let dir = config.notes_dir.file_name().map_or_else(|| config.notes_dir.display().to_string(), |n| n.to_string_lossy().into());
         set_text(&self.items.notes_dir, &format!("Change notes folder (\u{201c}{dir}\u{201d})…"));
+        self.items.channel_stable.set_checked(config.update_channel == Channel::Stable);
+        self.items.channel_nightly.set_checked(config.update_channel == Channel::Nightly);
+        if self.items.update_check.is_checked() != config.update_check {
+            self.items.update_check.set_checked(config.update_check);
+        }
 
         let look = match self.state {
             State::Recording(_) => Look::Recording,
             State::Starting | State::Busy(..) => Look::Busy,
             State::Idle | State::Died(_) => Look::Idle,
         };
+        let update_waiting = matches!(look, Look::Idle) && self.update.is_some();
         let frames = match look {
             Look::Idle => None,
             Look::Busy => Some((&self.busy, FRAME)),
@@ -481,12 +570,13 @@ impl Tray {
                     self.frame = frame;
                 }
             }
-            None if look != self.shown_icon => {
-                let _ = self.icon.set_icon_templated(Some(idle_icon()));
+            None if look != self.shown_icon || update_waiting != self.update_waiting => {
+                let _ = self.icon.set_icon_templated(Some(idle_icon_marked(update_waiting)));
             }
             None => {}
         }
         self.shown_icon = look;
+        self.update_waiting = update_waiting;
     }
 
     /// A recording nobody has spoken in for a while was probably forgotten: a reminder after
@@ -643,11 +733,23 @@ fn about(cli: &Path, config: &Config) {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|v| v.trim().strip_prefix("heylisten ").map(str::to_string))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let info = update::about_info(config);
+    let via = match (info.method, update::detect_brew_cask()) {
+        (InstallMethod::Homebrew, Some(cask)) => format!("Homebrew ({})", cask.token()),
+        (method, _) => method.label().to_string(),
+    };
     let (github, notes) = ("Open on GitHub", "What's new");
+    let notes_url = match info.channel {
+        Channel::Nightly => format!("{GITHUB}/releases/tag/nightly"),
+        Channel::Stable => format!("{GITHUB}/releases/tag/v{version}"),
+    };
     let answer = MessageDialog::new()
         .set_title("About heyListen")
         .set_description(format!(
-            "heyListen {version}\n\nMeeting notes for Norwegian meetings, made on your Mac: recording, transcription and summaries all stay on it.\n\nNotes go to {}\n\n{GITHUB}\nMIT license",
+            "heyListen {version} ({})\nChannel: {} · Installed via {}\n\nMeeting notes for Norwegian meetings, made on your Mac: recording, transcription and summaries all stay on it.\n\nNotes go to {}\n\n{GITHUB}\nMIT license",
+            info.commit_short,
+            info.channel.label(),
+            via,
             home_as_tilde(&config.notes_dir)
         ))
         .set_buttons(MessageButtons::YesNoCancelCustom(github.into(), notes.into(), "Close".into()))
@@ -655,8 +757,196 @@ fn about(cli: &Path, config: &Config) {
     if answer == MessageDialogResult::Custom(github.into()) {
         open(Path::new(GITHUB));
     } else if answer == MessageDialogResult::Custom(notes.into()) {
-        open(Path::new(&format!("{GITHUB}/releases/tag/v{version}")));
+        open(Path::new(&notes_url));
     }
+}
+
+/// When a Homebrew install changes update channel, show the brew command to switch casks
+/// (the two casks conflict; we never zip-replace a brew install).
+fn explain_brew_channel_switch(wanted: Channel) {
+    use rfd::{MessageButtons, MessageDialog};
+    let Some(installed) = update::detect_brew_cask() else { return };
+    if installed.channel() == wanted {
+        return;
+    }
+    let target = match wanted {
+        Channel::Stable => BrewCask::Stable,
+        Channel::Nightly => BrewCask::Nightly,
+    };
+    MessageDialog::new()
+        .set_title("Switch Homebrew cask")
+        .set_description(format!(
+            "Update checks will follow {}, but this copy is still the {} cask. heyListen never replaces a Homebrew install itself — run:\n\n{}\n\nThen reopen heyListen.",
+            wanted.label(),
+            installed.token(),
+            target.switch_from_command()
+        ))
+        .set_buttons(MessageButtons::Ok)
+        .show();
+}
+
+/// Dialog for an available update: what's new, then Update now / Later / Skip.
+fn offer_update(t: &mut Tray, config: &mut Config, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+    let Some(offer) = t.update.clone() else { return };
+    if !matches!(t.state, State::Idle) {
+        MessageDialog::new()
+            .set_title("Update available")
+            .set_description("heyListen will update when it isn't recording or making a note. Open the menu again when it's idle.")
+            .set_buttons(MessageButtons::Ok)
+            .show();
+        return;
+    }
+    let notes = update::truncate_notes(&offer.notes, 900);
+    let method = update::detect_install_method();
+    let brew = update::detect_brew_cask();
+    let how = match (method, brew, offer.channel) {
+        (InstallMethod::Homebrew, Some(cask), channel) if cask.channel() == channel => {
+            format!("Installed with Homebrew ({}). Update now runs `{}`.", cask.token(), cask.upgrade_command())
+        }
+        (InstallMethod::Homebrew, Some(cask), channel) => {
+            let target = match channel {
+                Channel::Stable => BrewCask::Stable,
+                Channel::Nightly => BrewCask::Nightly,
+            };
+            format!(
+                "This copy is the {} cask, but the update channel is {}. Switch casks with:\n\n{}\n\nUpdate now will show that command instead of replacing the app.",
+                cask.token(),
+                channel.label(),
+                target.switch_from_command()
+            )
+        }
+        (InstallMethod::Homebrew, None, _) => {
+            "Installed with Homebrew. Update now runs brew upgrade for the matching cask.".into()
+        }
+        (InstallMethod::Dev, _, _) => {
+            "This is a development build. Update now replaces the .app if you're running one; otherwise open the release page.".into()
+        }
+        (InstallMethod::Direct, _, _) => {
+            "Update now downloads the zip, checks its SHA-256, replaces heyListen.app and relaunches.".into()
+        }
+    };
+    let update_now = "Update now";
+    let later = "Later";
+    let skip = "Skip this version";
+    let answer = MessageDialog::new()
+        .set_title(&format!("Update available — {}", offer.title))
+        .set_description(format!("{notes}\n\n{how}"))
+        .set_buttons(MessageButtons::YesNoCancelCustom(update_now.into(), later.into(), skip.into()))
+        .show();
+    if answer == MessageDialogResult::Custom(skip.into()) {
+        if let Err(e) = config.set_update_skip(Some(&offer.id)) {
+            t.error = Some(format!("Couldn't save skipped update: {e:#}"));
+        } else {
+            t.update = None;
+        }
+    } else if answer == MessageDialogResult::Custom(update_now.into()) {
+        start_update(t, offer, method, brew, proxy.clone());
+    }
+}
+
+fn start_update(
+    t: &mut Tray,
+    offer: Available,
+    method: InstallMethod,
+    brew: Option<BrewCask>,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    use rfd::{MessageButtons, MessageDialog};
+
+    // Never replace binaries under a live recorder.
+    if matches!(recorder::status(), Ok(Status::Recording { .. })) {
+        MessageDialog::new()
+            .set_title("Can't update while recording")
+            .set_description("Stop the recording first. heyListen never updates mid-meeting.")
+            .set_buttons(MessageButtons::Ok)
+            .show();
+        return;
+    }
+
+    if method == InstallMethod::Homebrew {
+        let Some(cask) = brew else {
+            MessageDialog::new()
+                .set_title("Homebrew update")
+                .set_description("Couldn't tell which cask is installed. Try `brew upgrade --cask heylisten` or `brew upgrade --cask heylisten@nightly` in Terminal.")
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            return;
+        };
+        if cask.channel() != offer.channel {
+            let target = match offer.channel {
+                Channel::Stable => BrewCask::Stable,
+                Channel::Nightly => BrewCask::Nightly,
+            };
+            MessageDialog::new()
+                .set_title("Switch Homebrew cask")
+                .set_description(format!(
+                    "This install is {}. To follow {}, run:\n\n{}\n\nheyListen never zip-replaces a Homebrew install.",
+                    cask.token(),
+                    offer.channel.label(),
+                    target.switch_from_command()
+                ))
+                .set_buttons(MessageButtons::Ok)
+                .show();
+            return;
+        }
+        t.state = State::Busy(Job::Update, "Running brew upgrade…".into());
+        t.error = None;
+        let args = cask.upgrade_args();
+        thread::spawn(move || {
+            let result = Command::new("brew")
+                .args(args.iter().copied())
+                .output()
+                .map_err(|e| format!("couldn't run brew: {e}"))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(())
+                    } else {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        Err(format!("brew upgrade failed: {}", err.trim()))
+                    }
+                });
+            match result {
+                Ok(()) => {
+                    let app = update::app_bundle(&std::env::current_exe().unwrap_or_default())
+                        .unwrap_or_else(|| PathBuf::from("/Applications/heyListen.app"));
+                    let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
+                    let _ = proxy.send_event(UserEvent::Relaunch(app));
+                }
+                Err(e) => {
+                    let _ = proxy.send_event(UserEvent::Done(Err(e)));
+                }
+            }
+        });
+        return;
+    }
+
+    let Some(app) = update::app_bundle(&std::env::current_exe().unwrap_or_default()) else {
+        open(Path::new(&offer.html_url));
+        return;
+    };
+    t.state = State::Busy(Job::Update, "Downloading update…".into());
+    t.error = None;
+    thread::spawn(move || {
+        let progress = proxy.clone();
+        let result = update::apply_direct(&offer, &app, |done, total| {
+            if total > 0 {
+                let _ = progress.send_event(UserEvent::Busy(format!(
+                    "Downloading update… {}%",
+                    done * 100 / total
+                )));
+            }
+        });
+        match result {
+            Ok(app) => {
+                let _ = proxy.send_event(UserEvent::Busy("Relaunching…".into()));
+                let _ = proxy.send_event(UserEvent::Relaunch(app));
+            }
+            Err(e) => {
+                let _ = proxy.send_event(UserEvent::Done(Err(format!("Update failed: {e:#}"))));
+            }
+        }
+    });
 }
 
 /// "~/Desktop/meetings" rather than the full path.
@@ -708,6 +998,48 @@ fn spawn_checker(proxy: EventLoopProxy<UserEvent>) {
                 return;
             }
             thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
+
+/// Background update check: once at launch (if due / forced), then about every six hours.
+fn spawn_update_checker(proxy: EventLoopProxy<UserEvent>, force: bool) {
+    thread::spawn(move || {
+        if force {
+            let result = Config::load()
+                .map_err(|e| e.to_string())
+                .and_then(|c| update::check(&c).map_err(|e| e.to_string()));
+            let _ = proxy.send_event(UserEvent::Update(result));
+            return;
+        }
+        // Surface a cached offer immediately so the menu is right before the first network check.
+        if let Ok(config) = Config::load()
+            && let Some(cached) = update::cached_available(&config)
+            && proxy.send_event(UserEvent::Update(Ok(Some(cached)))).is_err()
+        {
+            return;
+        }
+        loop {
+            let Ok(config) = Config::load() else {
+                thread::sleep(Duration::from_secs(60));
+                continue;
+            };
+            if config.update_check && update::due_for_check(std::time::SystemTime::now()) {
+                let result = update::check(&config).map_err(|e| e.to_string());
+                if proxy.send_event(UserEvent::Update(result)).is_err() {
+                    return;
+                }
+            }
+            // Sleep in one-minute slices; the process exit ends this thread with the tray.
+            for _ in 0..(update::CHECK_EVERY.as_secs() / 60).max(1) {
+                thread::sleep(Duration::from_secs(60));
+                if let Ok(config) = Config::load()
+                    && config.update_check
+                    && update::due_for_check(std::time::SystemTime::now())
+                {
+                    break;
+                }
+            }
         }
     });
 }
@@ -795,9 +1127,15 @@ const DOT_RADIUS: f32 = 0.6;
 
 /// A ring: black on transparent, used as a template so macOS tints it for light and dark menu bars.
 fn idle_icon() -> Icon {
-    draw(|d| {
-        let coverage = edge(d - 0.55).min(edge(0.78 - d));
-        ([0, 0, 0], coverage)
+    idle_icon_marked(false)
+}
+
+/// Idle ring; with `marked`, a small centre fill hints that an update is waiting (still templated).
+fn idle_icon_marked(marked: bool) -> Icon {
+    draw(move |d| {
+        let ring = edge(d - 0.55).min(edge(0.78 - d));
+        let centre = if marked { edge(0.22 - d) } else { 0.0 };
+        ([0, 0, 0], ring.max(centre))
     })
 }
 

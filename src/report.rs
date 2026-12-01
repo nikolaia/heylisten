@@ -24,8 +24,12 @@ pub struct Report {
 pub fn draft(config: &Config) -> Report {
     let system = system_info();
     let settings = format!(
-        "summary engine: {:?}, debug: {}, keep audio: {}",
-        config.summary_engine, config.debug, config.keep_audio
+        "summary engine: {:?}, debug: {}, keep audio: {}, update: {} (check {})",
+        config.summary_engine,
+        config.debug,
+        config.keep_audio,
+        config.update_channel.as_str(),
+        if config.update_check { "on" } else { "off" },
     );
     let recorder = latest_recorder_log().unwrap_or_default();
     let tray = fs::read_to_string(data_dir().join("tray.log")).unwrap_or_default();
