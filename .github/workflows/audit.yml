@@ -1,12 +1,12 @@
-# Checks the dependencies against the RustSec advisory database every day, so a new advisory
-# shows up the day it's published instead of failing the next unrelated push.
+# Checks the dependencies against the RustSec advisory database once a week, so a new advisory
+# shows up on the next Monday run instead of failing the next unrelated push.
 #
 # Every action is pinned to a full commit SHA, so a moved tag can't change what runs here.
 name: Audit
 
 on:
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:
